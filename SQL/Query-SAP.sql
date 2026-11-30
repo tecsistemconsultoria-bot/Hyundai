@@ -1,4 +1,5 @@
 
+
 	--SELECT * FROM TOTVS_IF_SAP_DOC_SEND
 
 /*==========================================================
@@ -120,7 +121,9 @@ SELECT DISTINCT
 	WWTRK     = '',
 	STGRD     = '',
 	STBUD     = '',
-	BKTXT2    = ''
+	BKTXT2    = '',
+	KUNNR     = '',
+	WWKOS     = ''
 FROM TITULOS T
 INNER JOIN CT2010 CT2 ON CT2.R_E_C_N_O_ = T.CT2REC
                      AND CT2.D_E_L_E_T_ = ' '
