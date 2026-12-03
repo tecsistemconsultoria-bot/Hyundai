@@ -7,6 +7,7 @@ Lançamentos de partida dobrada são quebrados em duas linhas:
    DC = '1' -> linha de débito
    DC = '2' -> linha de crédito
 Datas são gravadas como texto AAAAMMDD (ex.: 20260930)
+Envia só títulos em aberto (E1_SALDO / E2_SALDO > 0)
 =============================================================*/
 
 USE PROTHEUS_SAP;
@@ -185,4 +186,7 @@ CROSS APPLY (
         CT2KEY   = LTRIM(RTRIM(CT2.CT2_KEY))
 ) AS CALC
 WHERE CT2.CT2_DATA BETWEEN '20261001' AND '20261031'  -- filtro de período
-  AND LADO.CONTA <> '';                                -- descarta o lado sem conta
+  AND LADO.CONTA <> ''                                 -- descarta o lado sem conta
+  -- Só títulos em aberto (com saldo)
+  AND ( (T.TIPO = 'REC' AND SE1.E1_SALDO > 0)
+     OR (T.TIPO = 'PAY' AND SE2.E2_SALDO > 0) );
