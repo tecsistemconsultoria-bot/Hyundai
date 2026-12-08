@@ -2,6 +2,18 @@
 #Include 'Topconn.ch'
 #Include 'TbiConn.ch'
 
+/***********************************************************************
+Autor: Nicolas B Fernandes
+Data: 03/12/2026
+Uso: Glovis
+Tipo: Job
+Rotina: Financeiro
+Função: GLHSAP03
+Info: Envia os documentos da TOTVS_IF_SAP_DOC_SEND para a API da
+      Glovis/SAP (Interface 07 - Posted Docs) e grava o retorno.
+      Cada envio gera um log na ZZL (evento 01 - API Doc Send).
+************************************************************************/
+
 /*
 +-------------------        GLHSAP03      -------------------------+
 | Envia os documentos da tabela TOTVS_IF_SAP_DOC_SEND               |
@@ -203,6 +215,7 @@ Static Function EnviaDoc(cIfNum)
 		cMsg := "Parametro MV_XSAPPSW (senha da API) nao configurado."
 		ConOut("[GLHSAP03] " + cIfNum + " - " + cMsg)
 		GravaRet(cIfNum, "E", cMsg)
+		GravaLog(cIfNum, .F., cMsg, cBody, "")
 		Return .F.
 	EndIf
 
@@ -273,6 +286,11 @@ Static Function EnviaDoc(cIfNum)
 	// ---------- 7) Grava o resultado na tabela ----------
 	GravaRet(cIfNum, cResult, cMsg)
 
+	// ---------- 8) Grava o log na ZZL ----------
+	GravaLog(cIfNum, lRet, ;
+	         IIf(lRet, "Enviado com sucesso", "HTTP " + cHttp + " - " + DecodeUTF8Safe(cMsg)), ;
+	         cBody, IIf(Empty(cResp), cErroPost, DecodeUTF8Safe(cResp)))
+
 Return lRet
 
 /*
@@ -301,6 +319,19 @@ Static Function GravaRet(cIfNum, cResult, cMsg)
 	If TcSqlExec(cSql) < 0
 		ConOut("[GLHSAP03] " + cIfNum + " - ERRO ao gravar retorno: " + TcSqlError())
 	EndIf
+
+Return
+
+/*
+GravaLog - grava o log do envio na ZZL (evento 01 - API Doc Send)
+O IFNUM e 'TOT' + filial + ..., entao a filial vem logo depois do 'TOT'
+*/
+Static Function GravaLog(cIfNum, lOk, cMsg, cEnvio, cResposta)
+
+	Local cFilOri := SubStr(cIfNum, 4, FWSizeFilial())
+
+	U_GLH08LOG("01", IIf(lOk, "1", "2"), cMsg, "CT2", cFilOri, cIfNum, 0, ;
+	           cEnvio, cResposta, "GLHSAP03")
 
 Return
 

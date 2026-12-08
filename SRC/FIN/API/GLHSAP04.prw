@@ -1,5 +1,28 @@
 #Include 'Protheus.ch'
 
+/***********************************************************************
+Autor: Nicolas B Fernandes
+Data: 03/12/2026
+Uso: Glovis
+Tipo: Job
+Rotina: Financeiro
+Função: GLHSAP04
+Info: Lê a TOTVS_IF_RC_DOC_FOR_APPROVAL e grava os títulos a receber
+      (SE1 - FINA040) e a pagar (SE2 - FINA050).
+      Cada título gera um log na ZZL (evento 02 - Criar Receber ou
+      03 - Criar Pagar).
+Parâmetros (SX6, tipo Caractere):
+      MV_XAPRTAB - tabela de leitura (opcional; padrão
+                   PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_DOC_FOR_APPROVAL)
+      MV_XAPRNTR - natureza dos títulos a receber (SE1) - obrigatório
+      MV_XAPRNTP - natureza dos títulos a pagar (SE2) - obrigatório
+      MV_XAPRBCO - banco dos títulos de adiantamento (RA e PA)
+      MV_XAPRAGE - agência desse banco
+      MV_XAPRCTA - conta desse banco
+                   (os três de banco são obrigatórios só para RA/PA
+                   e precisam existir juntos na SA6)
+************************************************************************/
+
 /*
 +-------------------        GLHSAP04      -------------------------+
 | Gravacao generica de titulos a receber (SE1) e a pagar (SE2).     |
@@ -24,6 +47,8 @@
 |  MV_XAPRTAB - tabela de leitura                                    |
 |  MV_XAPRNTR - natureza dos titulos a receber (sem padrao)          |
 |  MV_XAPRNTP - natureza dos titulos a pagar   (sem padrao)          |
+|  MV_XAPRBCO / MV_XAPRAGE / MV_XAPRCTA - banco, agencia e conta     |
+|               usados nos titulos RA (receber) e PA (pagar)         |
 |                                                                    |
 | Controle do que ja foi lido (coluna STATUS da tabela):            |
 |  vazio = pendente | 'S' = titulo gravado | 'E' = erro              |
@@ -129,6 +154,9 @@ User Function GLHSAP04(aParam)
 	Local nI         := 0
 	Local nOk        := 0
 	Local nErro      := 0
+	Local cTabTit    := ""
+	Local nRecTit    := 0
+	Local aEnvio     := {}
 
 	// Quando roda pelo Schedule, empresa e filial chegam no aParam
 	If ValType(aParam) == "A" .And. Len(aParam) >= 2
@@ -179,6 +207,20 @@ User Function GLHSAP04(aParam)
 			MarcaAprov(aLinhas[nI][1], aLinhas[nI][2], "E")
 			ConOut("[GLHSAP04] ERRO " + aLinhas[nI][1] + "/" + aLinhas[nI][2] + ": " + cErro)
 		EndIf
+
+		// Log na ZZL: 02 = Criar Receber / 03 = Criar Pagar
+		cTabTit := IIf(aLinhas[nI][3] == "REC", "SE1", "SE2")
+		nRecTit := IIf(lOk, (cTabTit)->(Recno()), 0)   // depois da inclusao a tabela fica no titulo novo
+
+		// O que foi enviado: linha da APPROVAL + campos do titulo
+		aEnvio := {{"IFNUM", aLinhas[nI][1]}, {"IFITM", aLinhas[nI][2]}}
+		aEval(aDados, {|x| aAdd(aEnvio, x)})
+
+		U_GLH08LOG(IIf(cTabTit == "SE1", "02", "03"), IIf(lOk, "1", "2"), ;
+		           IIf(lOk, "Titulo gravado com sucesso", cErro), ;
+		           cTabTit, xFilial(cTabTit), aLinhas[nI][4], nRecTit, ;
+		           aEnvio, ;
+		           IIf(lOk, "Titulo gravado com sucesso", cErro), "GLHSAP04")
 
 	Next nI
 
@@ -356,6 +398,10 @@ Static Function QuebraChave(cChave, aCampos, cErro)
 		nTotal += TamSX3(aCampos[nI])[1]
 	Next nI
 
+	// A coluna CT2_KEY tem 200 posicoes, e a query devolve o campo
+	// completado com espacos ate esse tamanho: tira os do fim
+	cChave := RTrim(cChave)
+
 	If Len(cChave) > nTotal
 		cErro := "CT2_KEY maior que o esperado (" + cValToChar(Len(cChave)) + ;
 		         " posicoes, esperado " + cValToChar(nTotal) + "): " + cChave
@@ -402,7 +448,9 @@ Static Function MarcaAprov(cIfNum, cIfItm, cStatus)
 	Local cSql    := ""
 
 	cSql := "UPDATE " + cTabela + " " + ;
-	        "SET [STATUS] = '" + cStatus + "' " + ;
+	        "SET [STATUS] = '" + cStatus + "', " + ;
+	        "    LASTDATE = '" + DtoS(Date()) + "', " + ;
+	        "    LASTTIME = '" + StrTran(Time(), ":", "") + "' " + ;
 	        "WHERE IFNUM = '" + cIfNum + "' AND IFITM = '" + cIfItm + "' "
 
 	If TcSqlExec(cSql) < 0
@@ -429,6 +477,7 @@ Static Function GrvTitRec(aDados, cErro)
 	Local cLoja    := PadR(PegaVal(aDados, "E1_LOJA"   , ""), TamSX3("E1_LOJA")[1])
 	Local cNaturez := PadR(PegaVal(aDados, "E1_NATUREZ", ""), TamSX3("E1_NATUREZ")[1])
 	Local lRet     := .F.
+	Local aAuto    := {}
 
 	Private lMsErroAuto    := .F.
 	Private lMsHelpAuto    := .T.
@@ -457,8 +506,19 @@ Static Function GrvTitRec(aDados, cErro)
 		Return .F.
 	EndIf
 
-	// 3) Grava pela rotina padrao (3 = inclusao)
-	MsExecAuto({|x, y| FINA040(x, y)}, MontaAuto(aDados, "SE1"), 3)
+	// 3) Monta os dados no formato do ExecAuto
+	aAuto := MontaAuto(aDados, "SE1")
+
+	// RA (recebimento antecipado) exige banco, agencia e conta
+	If AllTrim(cTipo) == "RA"
+		If !BancoAdt(@aAuto, "CBCOAUTO", "CAGEAUTO", "CCTAAUTO", @cErro)
+			RestArea(aArea)
+			Return .F.
+		EndIf
+	EndIf
+
+	// 4) Grava pela rotina padrao (3 = inclusao)
+	MsExecAuto({|x, y| FINA040(x, y)}, aAuto, 3)
 
 	If lMsErroAuto
 		cErro := LeErroAuto()
@@ -488,6 +548,7 @@ Static Function GrvTitPag(aDados, cErro)
 	Local cLoja    := PadR(PegaVal(aDados, "E2_LOJA"   , ""), TamSX3("E2_LOJA")[1])
 	Local cNaturez := PadR(PegaVal(aDados, "E2_NATUREZ", ""), TamSX3("E2_NATUREZ")[1])
 	Local lRet     := .F.
+	Local aAuto    := {}
 
 	Private lMsErroAuto    := .F.
 	Private lMsHelpAuto    := .T.
@@ -516,8 +577,19 @@ Static Function GrvTitPag(aDados, cErro)
 		Return .F.
 	EndIf
 
-	// 3) Grava pela rotina padrao (3 = inclusao)
-	MsExecAuto({|x, y, z| FINA050(x, y, z)}, MontaAuto(aDados, "SE2"), , 3)
+	// 3) Monta os dados no formato do ExecAuto
+	aAuto := MontaAuto(aDados, "SE2")
+
+	// PA (pagamento antecipado) exige banco, agencia e conta
+	If AllTrim(cTipo) == "PA"
+		If !BancoAdt(@aAuto, "AUTBANCO", "AUTAGENCIA", "AUTCONTA", @cErro)
+			RestArea(aArea)
+			Return .F.
+		EndIf
+	EndIf
+
+	// 4) Grava pela rotina padrao (3 = inclusao)
+	MsExecAuto({|x, y, z| FINA050(x, y, z)}, aAuto, , 3)
 
 	If lMsErroAuto
 		cErro := LeErroAuto()
@@ -528,6 +600,35 @@ Static Function GrvTitPag(aDados, cErro)
 	RestArea(aArea)
 
 Return lRet
+
+/*
+BancoAdt - inclui banco, agencia e conta no ExecAuto dos titulos
+de adiantamento (RA no receber / PA no pagar).
+Os dados vem dos parametros MV_XAPRBCO, MV_XAPRAGE e MV_XAPRCTA
+e o banco precisa existir na SA6.
+*/
+Static Function BancoAdt(aAuto, cCpoBco, cCpoAge, cCpoCta, cErro)
+
+	Local cBanco   := PadR(AllTrim(SuperGetMV("MV_XAPRBCO", .F., "")), TamSX3("A6_COD")[1])
+	Local cAgencia := PadR(AllTrim(SuperGetMV("MV_XAPRAGE", .F., "")), TamSX3("A6_AGENCIA")[1])
+	Local cConta   := PadR(AllTrim(SuperGetMV("MV_XAPRCTA", .F., "")), TamSX3("A6_NUMCON")[1])
+
+	If Empty(cBanco) .Or. Empty(cAgencia) .Or. Empty(cConta)
+		cErro := "Parametros MV_XAPRBCO / MV_XAPRAGE / MV_XAPRCTA (banco do adiantamento) nao preenchidos."
+		Return .F.
+	EndIf
+
+	SA6->(DbSetOrder(1))   // A6_FILIAL + A6_COD + A6_AGENCIA + A6_NUMCON
+	If !SA6->(DbSeek(xFilial("SA6") + cBanco + cAgencia + cConta))
+		cErro := "Banco " + AllTrim(cBanco) + "/" + AllTrim(cAgencia) + "/" + AllTrim(cConta) + " nao existe na SA6."
+		Return .F.
+	EndIf
+
+	aAdd(aAuto, {cCpoBco, cBanco  , Nil})
+	aAdd(aAuto, {cCpoAge, cAgencia, Nil})
+	aAdd(aAuto, {cCpoCta, cConta  , Nil})
+
+Return .T.
 
 /*
 MontaAuto - transforma { {"CAMPO", valor} } no formato do ExecAuto

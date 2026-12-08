@@ -24,6 +24,7 @@ User Function GLHSAP05()
     Local aErro    := {}
     Local nI       := 0
     Local lAchou   := .F.
+    Local lOk      := .F.
 
     Private lMsErroAuto    := .F.
     Private lAutoErrNoFile := .T.
@@ -97,9 +98,11 @@ User Function GLHSAP05()
 
                 MSExecAuto({|x,y| Fina070(x,y)}, aBaixa, 3) //Operação a ser realizada (3 = Baixa, 5 = cancelamento, 6 = Exclusão)
 
+                lOk   := !lMsErroAuto
+                cErro := ""
+
                 If lMsErroAuto
                     aErro := GetAutoGRLog()
-                    cErro := ""
                     For nI := 1 To Len(aErro)
                         cErro += aErro[nI] + CRLF
                     Next nI
@@ -108,11 +111,20 @@ User Function GLHSAP05()
                     cLog += "OK   - " + cType + " - Baixa realizada com sucesso para o registro: " + cChave + CRLF
                 EndIf
 
+                //Log na ZZL (04 = Baixa Receber)
+                U_GLH08LOG("04", IIf(lOk, "1", "2"), IIf(lOk, "Baixa realizada com sucesso", cErro), ;
+                           "SE1", (cTemp)->E1_FILIAL, cChave, (cTemp)->R_E_C_N_O_, ;
+                           aBaixa, IIf(lOk, "Baixa realizada com sucesso", cErro), "GLHSAP05")
+
                 (cTemp)->(DbSkip())
             EndDo
 
             If !lAchou
                 cLog += "NAO ENCONTRADO - " + cType + " - Registro: " + cChave + " (chave nao bate | titulo sem saldo | Já Baixado)" + CRLF
+
+                //Log na ZZL (04 = Baixa Receber)
+                U_GLH08LOG("04", "2", "Titulo nao encontrado (chave nao bate, sem saldo ou ja baixado)", ;
+                           "SE1", "", cChave, 0, "", "", "GLHSAP05")
             EndIf
 
             (cTemp)->(DbCloseArea())
@@ -168,9 +180,11 @@ User Function GLHSAP05()
 
                 MSExecAuto({|x,y| Fina080(x,y)}, aBaixa, 3) //Operação a ser realizada (3 = Baixa, 5 = cancelamento, 6 = Exclusão)
 
+                lOk   := !lMsErroAuto
+                cErro := ""
+
                 If lMsErroAuto
                     aErro := GetAutoGRLog()
-                    cErro := ""
                     For nI := 1 To Len(aErro)
                         cErro += aErro[nI] + CRLF
                     Next nI
@@ -179,11 +193,20 @@ User Function GLHSAP05()
                     cLog += "OK   - " + cType + " - Baixa realizada com sucesso para o registro: " + cChave + CRLF
                 EndIf
 
+                //Log na ZZL (05 = Baixa Pagar)
+                U_GLH08LOG("05", IIf(lOk, "1", "2"), IIf(lOk, "Baixa realizada com sucesso", cErro), ;
+                           "SE2", (cTemp)->E2_FILIAL, cChave, (cTemp)->R_E_C_N_O_, ;
+                           aBaixa, IIf(lOk, "Baixa realizada com sucesso", cErro), "GLHSAP05")
+
                 (cTemp)->(DbSkip())
             EndDo
 
             If !lAchou
                 cLog += "NAO ENCONTRADO - " + cType + " - Registro: " + cChave + " (chave nao bate ou titulo sem saldo | Já Baixado)" + CRLF
+
+                //Log na ZZL (05 = Baixa Pagar)
+                U_GLH08LOG("05", "2", "Titulo nao encontrado (chave nao bate, sem saldo ou ja baixado)", ;
+                           "SE2", "", cChave, 0, "", "", "GLHSAP05")
             EndIf
 
             (cTemp)->(DbCloseArea())

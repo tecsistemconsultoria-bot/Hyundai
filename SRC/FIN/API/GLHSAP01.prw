@@ -2,6 +2,18 @@
 #Include 'Topconn.ch'
 #Include 'TbiConn.ch'
 
+/***********************************************************************
+Autor: Nicolas B Fernandes
+Data: 03/12/2026
+Uso: Glovis
+Tipo: Job
+Rotina: Financeiro
+Função: GLHSAP01
+Info: Envia os lançamentos contábeis (CT2) de Contas a Pagar (SE2) e
+      Contas a Receber (SE1) para a tabela TOTVS_IF_RC_DOC_FOR_APPROVAL
+      (banco PROTHEUS_SAP_EAI).
+************************************************************************/
+
 /*
 +-------------------        GLHSAP01      -------------------------+
 | Job: envia lancamentos contabeis (CT2) de Contas a Pagar (SE2)    |

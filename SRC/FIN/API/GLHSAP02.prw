@@ -1,6 +1,18 @@
 #Include 'Protheus.ch'
 #Include 'Topconn.ch'
 
+/***********************************************************************
+Autor: Nicolas B Fernandes
+Data: 03/12/2026
+Uso: Glovis
+Tipo: Atualizações
+Rotina: Financeiro
+Função: GLHSAP02
+Info: Rotina de menu: envia os lançamentos contábeis (CT2) de títulos
+      a receber (SE1) e a pagar (SE2), inclusão e baixa, para a tabela
+      TOTVS_IF_SAP_DOC_SEND (banco PROTHEUS_SAP_EAI).
+************************************************************************/
+
 /*
 +-------------------        GLHSAP02      -------------------------+
 | Rotina de menu: envia os lancamentos contabeis (CT2) ligados a    |
