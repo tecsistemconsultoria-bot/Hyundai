@@ -1,238 +1,164 @@
 #Include 'Protheus.ch'
-#include "tbiconn.ch"
 
 /***********************************************************************
-Autor: Otavio Barreiro
-Data: 05/12/2026
+Autor: Otávio Barreiro
+Data: 08/12/2026
+Uso: Glovis
+Tipo: Atualizações
 Rotina: Financeiro
 Função: GLHSAP05
-Info: Baixa automática dos títulos a receber (SE1) e a pagar (SE2)
-      compensados no SAP, conforme TOTVS_IF_RC_CLEAR_DOC, gerando log
+Info: Tela Code Mapp - mostra a tabela TOTVS_IF_RC_CODE_MAPP
+      (banco PROTHEUS_SAP_EAI) em uma grade, só para consulta.
 ************************************************************************/
+
+// Banco e tabela que a tela mostra
+#Define BANCO_EAI  "PROTHEUS_SAP_EAI"
+#Define TABELA     "TOTVS_IF_RC_CODE_MAPP"
+#Define TITULO     "Code Mapp"
+#Define ROTINA     "GLHSAP05"
+
 User Function GLHSAP05()
 
-    Local aBaixa   := {}
-    Local cTemp    := ""
-    Local cQuery   := ""
-    Local aArea    := GetArea()
-    Local cType    := ""
-    Local cQryKey  := ""
-    Local cAliasKey:= GetNextAlias()
-    Local cChave   := ""
-    Local cLog     := ""
-    Local cErro    := ""
-    Local aErro    := {}
-    Local nI       := 0
-    Local lAchou   := .F.
-    Local lOk      := .F.
+	Local aArea := GetArea()
 
-    Private lMsErroAuto    := .F.
-    Private lAutoErrNoFile := .T.
+	// Confere se a tabela existe antes de abrir a tela
+	If TabExiste(BANCO_EAI, TABELA)
+		TelaBanco(BANCO_EAI + ".dbo." + TABELA)
+	EndIf
 
-    cTemp := GetNextAlias()
-
-    //Chaves compensadas no SAP com o tipo do documento enviado (REC/PAY)
-	cQryKey := "USE PROTHEUS_SAP_EAI;"
-    cQryKey += "SELECT DISTINCT RC.CT2_KEY, SD.TYPE AS TIPO "
-    cQryKey += "FROM TOTVS_IF_RC_CLEAR_DOC RC "
-    cQryKey += "INNER JOIN TOTVS_IF_RC_DOC_FOR_APPROVAL SD ON SD.CT2_KEY = RC.CT2_KEY "
-
-    cQryKey := ChangeQuery(cQryKey)
-
-    DbUseArea(.T.,"TOPCONN",TcGenQry(,,cQryKey),cAliasKey,.F.,.T.)
-
-    While !(cAliasKey)->(Eof())
-
-        cChave := AllTrim((cAliasKey)->CT2_KEY)
-        cType  := Upper(AllTrim((cAliasKey)->TIPO))
-
-        //REC = título a receber (SE1) / PAY = título a pagar (SE2)
-        If cType == "REC"
-
-            //Títulos a receber da chave que ainda possuem saldo
-            cQuery := "SELECT * FROM "+RetSqlName("SE1") + " "
-            cQuery += "WHERE E1_FILIAL+E1_CLIENTE+E1_LOJA+E1_PREFIXO+E1_NUM+E1_PARCELA+E1_TIPO = '" + cChave + "' "
-            cQuery += "AND E1_SALDO > 0 "
-            cQuery += "AND D_E_L_E_T_ <> '*' "
-
-             //Proteção para verificar se há dados já na tabela temporária
-            If Select(cTemp) > 0
-                (cTemp)->(DbCloseArea())
-                cTemp := GetNextAlias()
-            Endif
-                
-            //Conversão da query para a sintaxe do banco de dados do cliente
-            cQuery := ChangeQuery(cQuery)
-            
-            //Execução da query no banco de dados 
-            DbUseArea(.T.,"TOPCONN",TcGenQry(,,cQuery),cTemp,.F.,.T.)
-            
-            DbSelectArea(cTemp)
-
-            lAchou := .F.
-
-            While !(cTemp)->(Eof())
-
-                lAchou := .T.
-
-                aBaixa := {}
-
-                AAdd(aBaixa, {"E1_PREFIXO"  , (cTemp)->E1_PREFIXO, Nil})
-                AAdd(aBaixa, {"E1_NUM"      , (cTemp)->E1_NUM    , Nil})
-                AAdd(aBaixa, {"E1_PARCELA"  , (cTemp)->E1_PARCELA, Nil})
-                AAdd(aBaixa, {"E1_TIPO"     , (cTemp)->E1_TIPO   , Nil})
-                AAdd(aBaixa, {"E1_CLIENTE"  , (cTemp)->E1_CLIENTE, Nil})
-                AAdd(aBaixa, {"E1_LOJA"     , (cTemp)->E1_LOJA   , Nil})
-                //Baixa pelo saldo total, motivo NOR no caixa CX1
-                AAdd(aBaixa, {"AUTMOTBX"    , "NOR"              , Nil})
-                AAdd(aBaixa, {"AUTBANCO"    , "CX1"              , Nil})
-                AAdd(aBaixa, {"AUTAGENCIA"  , "00001"            , Nil})
-                AAdd(aBaixa, {"AUTCONTA"    , "0000000001"       , Nil})
-                AAdd(aBaixa, {"AUTDTBAIXA"  , dDataBase          , Nil})
-                AAdd(aBaixa, {"AUTDTCREDITO", dDataBase          , Nil})
-                AAdd(aBaixa, {"AUTHIST"     , "BAIXA TESTE"      , Nil})
-                AAdd(aBaixa, {"AUTJUROS"    , 0                  , Nil})
-                AAdd(aBaixa, {"AUTVALREC"   , (cTemp)->E1_SALDO  , Nil})
-
-                lMsErroAuto := .F.
-
-                MSExecAuto({|x,y| Fina070(x,y)}, aBaixa, 3) //Operação a ser realizada (3 = Baixa, 5 = cancelamento, 6 = Exclusão)
-
-                lOk   := !lMsErroAuto
-                cErro := ""
-
-                If lMsErroAuto
-                    aErro := GetAutoGRLog()
-                    For nI := 1 To Len(aErro)
-                        cErro += aErro[nI] + CRLF
-                    Next nI
-                    cLog += "ERRO - " + cType + " - Registro: " + cChave + CRLF + cErro + CRLF
-                Else
-                    cLog += "OK   - " + cType + " - Baixa realizada com sucesso para o registro: " + cChave + CRLF
-                EndIf
-
-                //Log na ZZL (04 = Baixa Receber)
-                U_GLH08LOG("04", IIf(lOk, "1", "2"), IIf(lOk, "Baixa realizada com sucesso", cErro), ;
-                           "SE1", (cTemp)->E1_FILIAL, cChave, (cTemp)->R_E_C_N_O_, ;
-                           aBaixa, IIf(lOk, "Baixa realizada com sucesso", cErro), "GLHSAP05")
-
-                (cTemp)->(DbSkip())
-            EndDo
-
-            If !lAchou
-                cLog += "NAO ENCONTRADO - " + cType + " - Registro: " + cChave + " (chave nao bate | titulo sem saldo | Já Baixado)" + CRLF
-
-                //Log na ZZL (04 = Baixa Receber)
-                U_GLH08LOG("04", "2", "Titulo nao encontrado (chave nao bate, sem saldo ou ja baixado)", ;
-                           "SE1", "", cChave, 0, "", "", "GLHSAP05")
-            EndIf
-
-            (cTemp)->(DbCloseArea())
-
-        ElseIf cType == "PAY"
-
-            //Títulos a pagar da chave que ainda possuem saldo
-            cQuery := "SELECT * FROM " + RetSqlName("SE2") + " "
-            cQuery += "WHERE E2_FILIAL+E2_PREFIXO+E2_NUM+E2_PARCELA+E2_TIPO+E2_FORNECE+E2_LOJA = '" + cChave + "' "
-            cQuery += "AND E2_SALDO > 0 "
-            cQuery += "AND D_E_L_E_T_ <> '*' "
-
-             //Proteção para verificar se há dados já na tabela temporária
-            If Select(cTemp) > 0
-                (cTemp)->(DbCloseArea())
-                cTemp := GetNextAlias()
-            Endif
-                
-            //Conversão da query para a sintaxe do banco de dados do cliente
-            cQuery := ChangeQuery(cQuery)
-            
-            //Execução da query no banco de dados 
-            DbUseArea(.T.,"TOPCONN",TcGenQry(,,cQuery),cTemp,.F.,.T.)
-            
-            DbSelectArea(cTemp)
-
-            lAchou := .F.
-
-            While !(cTemp)->(Eof())
-
-                lAchou := .T.
-
-                aBaixa := {}
-
-                AAdd(aBaixa, {"E2_PREFIXO"  , (cTemp)->E2_PREFIXO, Nil})
-                AAdd(aBaixa, {"E2_NUM"      , (cTemp)->E2_NUM    , Nil})
-                AAdd(aBaixa, {"E2_PARCELA"  , (cTemp)->E2_PARCELA, Nil})
-                AAdd(aBaixa, {"E2_TIPO"     , (cTemp)->E2_TIPO   , Nil})
-                AAdd(aBaixa, {"E2_FORNECE"  , (cTemp)->E2_FORNECE, Nil})
-                AAdd(aBaixa, {"E2_LOJA"     , (cTemp)->E2_LOJA   , Nil})
-                //Baixa pelo saldo total, motivo DEB no banco 001
-                AAdd(aBaixa, {"AUTMOTBX"    , "DEB"              , Nil})
-                AAdd(aBaixa, {"AUTBANCO"    , "001"              , Nil})
-                AAdd(aBaixa, {"AUTAGENCIA"  , "AG001"            , Nil})
-                AAdd(aBaixa, {"AUTCONTA"    , "CTA001"           , Nil})
-                AAdd(aBaixa, {"AUTDTBAIXA"  , dDataBase          , Nil})
-                AAdd(aBaixa, {"AUTDTCREDITO", dDataBase          , Nil})
-                AAdd(aBaixa, {"AUTHIST"     , "BAIXA TESTE"      , Nil})
-                AAdd(aBaixa, {"AUTJUROS"    , 0                  , Nil})
-                AAdd(aBaixa, {"AUTVLRPG"    , (cTemp)->E2_SALDO  , Nil})
-
-                lMsErroAuto := .F.
-
-                MSExecAuto({|x,y| Fina080(x,y)}, aBaixa, 3) //Operação a ser realizada (3 = Baixa, 5 = cancelamento, 6 = Exclusão)
-
-                lOk   := !lMsErroAuto
-                cErro := ""
-
-                If lMsErroAuto
-                    aErro := GetAutoGRLog()
-                    For nI := 1 To Len(aErro)
-                        cErro += aErro[nI] + CRLF
-                    Next nI
-                    cLog += "ERRO - " + cType + " - Registro: " + cChave + CRLF + cErro + CRLF
-                Else
-                    cLog += "OK   - " + cType + " - Baixa realizada com sucesso para o registro: " + cChave + CRLF
-                EndIf
-
-                //Log na ZZL (05 = Baixa Pagar)
-                U_GLH08LOG("05", IIf(lOk, "1", "2"), IIf(lOk, "Baixa realizada com sucesso", cErro), ;
-                           "SE2", (cTemp)->E2_FILIAL, cChave, (cTemp)->R_E_C_N_O_, ;
-                           aBaixa, IIf(lOk, "Baixa realizada com sucesso", cErro), "GLHSAP05")
-
-                (cTemp)->(DbSkip())
-            EndDo
-
-            If !lAchou
-                cLog += "NAO ENCONTRADO - " + cType + " - Registro: " + cChave + " (chave nao bate ou titulo sem saldo | Já Baixado)" + CRLF
-
-                //Log na ZZL (05 = Baixa Pagar)
-                U_GLH08LOG("05", "2", "Titulo nao encontrado (chave nao bate, sem saldo ou ja baixado)", ;
-                           "SE2", "", cChave, 0, "", "", "GLHSAP05")
-            EndIf
-
-            (cTemp)->(DbCloseArea())
-
-        Else
-
-            cLog += "TIPO INVALIDO - [" + cType + "] - Registro: " + cChave + CRLF
-
-        Endif
-
-        (cAliasKey)->(DbSkip())
-    EndDo
-
-    (cAliasKey)->(DbCloseArea())
-
-    RestArea(aArea)
-
-    If Empty(cLog)
-        cLog := "Nenhum registro encontrado para processar." + CRLF
-    EndIf
-
-    //Grava o log em C:\temp e exibe em tela quando houver interface
-    MemoWrite("C:\temp\GLHSAP05_" + DtoS(Date()) + "_" + StrTran(Time(), ":", "") + ".txt", cLog)
-
-    If !IsBlind()
-        SHOWLOG(cLog)
-    EndIf
+	RestArea(aArea)
 
 Return
+
+/*=================================================================
+Autor: Otávio Barreiro
+Data: 08/12/2026
+Info: Lê a tabela inteira e mostra em uma grade (TWBrowse)
+*==================================================================*/
+Static Function TelaBanco(cTabela)
+
+	Local aCabec    := {}
+	Local aTamanhos := {}
+	Local aDados    := {}
+	Local aLinha    := {}
+	Local aStru     := {}
+	Local cAliasQry := GetNextAlias()
+	Local cQuery    := ""
+	Local cErro     := ""
+	Local cTitulo   := ""
+	Local bErroAnt  := Nil
+	Local nI        := 0
+	Local oDlg      := Nil
+	Local oBrw      := Nil
+	Local oPnlBot   := Nil
+	Local aTamTela  := FwGetDialogSize(oMainWnd)   // tamanho da área útil da tela
+
+	cQuery := "SELECT * FROM " + cTabela + " WITH (NOLOCK)"
+
+	bErroAnt := ErrorBlock({|oErro| cErro := oErro:Description, Break(oErro)})
+
+	Begin Sequence
+		DbUseArea(.T., "TOPCONN", TCGenQry(, , cQuery), cAliasQry, .F., .T.)
+	End Sequence
+
+	ErrorBlock(bErroAnt)
+
+	If !Empty(cErro) .Or. Select(cAliasQry) == 0
+		MsgStop("Não foi possível ler a tabela '" + cTabela + "'." + CRLF + cErro + CRLF + TCSqlError(), ROTINA)
+		Return
+	EndIf
+
+	aStru := (cAliasQry)->(DbStruct())
+
+	For nI := 1 To Len(aStru)
+		aAdd(aCabec, aStru[nI][1])
+		aAdd(aTamanhos, Max(Len(aStru[nI][1]), Min(aStru[nI][3], 40)) * 4)
+	Next nI
+
+	While !(cAliasQry)->(Eof())
+
+		aLinha := {}
+
+		For nI := 1 To Len(aStru)
+			aAdd(aLinha, AllTrim(cValToChar((cAliasQry)->(FieldGet(nI)))))
+		Next nI
+
+		aAdd(aDados, aLinha)
+
+		(cAliasQry)->(DbSkip())
+
+	EndDo
+
+	(cAliasQry)->(DbCloseArea())
+
+	cTitulo := TITULO + " - (" + AllTrim(cValToChar(Len(aDados))) + ") registro(s)"
+
+	// TWBrowse não aceita array vazio: põe uma linha em branco
+	If Len(aDados) == 0
+		aLinha := {}
+		For nI := 1 To Len(aStru)
+			aAdd(aLinha, "")
+		Next nI
+		aAdd(aDados, aLinha)
+	EndIf
+
+	// Janela do tamanho da tela inteira
+	DEFINE MSDIALOG oDlg TITLE cTitulo FROM aTamTela[1], aTamTela[2] TO aTamTela[3], aTamTela[4] PIXEL
+
+	// Painel embaixo só para o botão Fechar
+	oPnlBot := TPanel():New(0, 0, "", oDlg, , , , , , 0, 20)
+	oPnlBot:Align := CONTROL_ALIGN_BOTTOM
+
+	DEFINE SBUTTON FROM 004, 005 TYPE 2 ACTION oDlg:End() ENABLE OF oPnlBot
+
+	// Grade ocupa todo o resto da janela
+	oBrw := TWBrowse():New(0, 0, 0, 0, , aCabec, aTamanhos, oDlg, , , , , , , , , , , , .F., , .T., , .F., , .T., .T.)
+	oBrw:Align := CONTROL_ALIGN_ALLCLIENT
+	oBrw:SetArray(aDados)
+	oBrw:bLine := {|| aDados[oBrw:nAt]}
+
+	ACTIVATE MSDIALOG oDlg CENTERED
+
+Return
+
+/*=================================================================
+Autor: Otávio Barreiro
+Data: 08/12/2026
+Info: Confere no INFORMATION_SCHEMA do banco se a tabela existe.
+      Mostra a mensagem e devolve .F. quando não existe ou dá erro.
+*==================================================================*/
+Static Function TabExiste(cBanco, cTabela)
+
+	Local lExiste   := .F.
+	Local cAliasQry := GetNextAlias()
+	Local cQuery    := ""
+	Local cErro     := ""
+	Local bErroAnt  := Nil
+
+	cQuery := "SELECT COUNT(*) AS QTD "
+	cQuery += "  FROM " + cBanco + ".INFORMATION_SCHEMA.TABLES "
+	cQuery += " WHERE TABLE_TYPE = 'BASE TABLE' "
+	cQuery += "   AND UPPER(TABLE_NAME) = '" + Upper(cTabela) + "' "
+
+	bErroAnt := ErrorBlock({|oErro| cErro := oErro:Description, Break(oErro)})
+
+	Begin Sequence
+		DbUseArea(.T., "TOPCONN", TCGenQry(, , cQuery), cAliasQry, .F., .T.)
+	End Sequence
+
+	ErrorBlock(bErroAnt)
+
+	If !Empty(cErro) .Or. Select(cAliasQry) == 0
+		MsgStop("Não foi possível consultar o banco '" + cBanco + "'." + CRLF + cErro + CRLF + TCSqlError(), ROTINA)
+		Return .F.
+	EndIf
+
+	lExiste := (cAliasQry)->QTD > 0
+
+	(cAliasQry)->(DbCloseArea())
+
+	If !lExiste
+		MsgStop("A tabela '" + cTabela + "' não existe no banco '" + cBanco + "'.", ROTINA)
+	EndIf
+
+Return lExiste

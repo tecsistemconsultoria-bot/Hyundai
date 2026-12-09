@@ -7,14 +7,14 @@ Uso: Glovis
 Tipo: Atualizações
 Rotina: Financeiro
 Função: GLHSAP06
-Info: Tela Code Mapp - mostra a tabela TOTVS_IF_RC_CODE_MAPP
+Info: Tela Doc Mapping - mostra a tabela TOTVS_IF_RC_DOC_MAPPING
       (banco PROTHEUS_SAP_EAI) em uma grade, só para consulta.
 ************************************************************************/
 
 // Banco e tabela que a tela mostra
 #Define BANCO_EAI  "PROTHEUS_SAP_EAI"
-#Define TABELA     "TOTVS_IF_RC_CODE_MAPP"
-#Define TITULO     "Code Mapp"
+#Define TABELA     "TOTVS_IF_RC_DOC_MAPPING"
+#Define TITULO     "Doc Mapping"
 #Define ROTINA     "GLHSAP06"
 
 User Function GLHSAP06()
@@ -50,7 +50,11 @@ Static Function TelaBanco(cTabela)
 	Local nI        := 0
 	Local oDlg      := Nil
 	Local oBrw      := Nil
+	Local oPnlBot   := Nil
+	Local aTamTela  := FwGetDialogSize(oMainWnd)   // tamanho da área útil da tela
 
+	// Nome completo (banco.dbo.tabela): não precisa de USE,
+	// então a conexão do Protheus continua no banco dele
 	cQuery := "SELECT * FROM " + cTabela + " WITH (NOLOCK)"
 
 	bErroAnt := ErrorBlock({|oErro| cErro := oErro:Description, Break(oErro)})
@@ -100,13 +104,20 @@ Static Function TelaBanco(cTabela)
 		aAdd(aDados, aLinha)
 	EndIf
 
-	DEFINE MSDIALOG oDlg TITLE cTitulo FROM 0, 0 TO 600, 1000 PIXEL
+	// Janela do tamanho da tela inteira
+	DEFINE MSDIALOG oDlg TITLE cTitulo FROM aTamTela[1], aTamTela[2] TO aTamTela[3], aTamTela[4] PIXEL
 
-	oBrw := TWBrowse():New(005, 005, 490, 265, , aCabec, aTamanhos, oDlg, , , , , , , , , , , , .F., , .T., , .F., , .T., .T.)
+	// Painel embaixo só para o botão Fechar
+	oPnlBot := TPanel():New(0, 0, "", oDlg, , , , , , 0, 20)
+	oPnlBot:Align := CONTROL_ALIGN_BOTTOM
+
+	DEFINE SBUTTON FROM 004, 005 TYPE 2 ACTION oDlg:End() ENABLE OF oPnlBot
+
+	// Grade ocupa todo o resto da janela
+	oBrw := TWBrowse():New(0, 0, 0, 0, , aCabec, aTamanhos, oDlg, , , , , , , , , , , , .F., , .T., , .F., , .T., .T.)
+	oBrw:Align := CONTROL_ALIGN_ALLCLIENT
 	oBrw:SetArray(aDados)
 	oBrw:bLine := {|| aDados[oBrw:nAt]}
-
-	DEFINE SBUTTON FROM 280, 465 TYPE 2 ACTION oDlg:End() ENABLE OF oDlg
 
 	ACTIVATE MSDIALOG oDlg CENTERED
 

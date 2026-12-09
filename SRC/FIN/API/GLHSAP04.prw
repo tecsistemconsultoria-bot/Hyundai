@@ -1,682 +1,413 @@
 #Include 'Protheus.ch'
+#include "tbiconn.ch"
 
 /***********************************************************************
-Autor: Nicolas B Fernandes
-Data: 03/12/2026
-Uso: Glovis
-Tipo: Job
+Autor: Otavio Barreiro
+Data: 05/12/2026
 Rotina: Financeiro
 Função: GLHSAP04
-Info: Lê a TOTVS_IF_RC_DOC_FOR_APPROVAL e grava os títulos a receber
-      (SE1 - FINA040) e a pagar (SE2 - FINA050).
-      Cada título gera um log na ZZL (evento 02 - Criar Receber ou
-      03 - Criar Pagar).
-Parâmetros (SX6, tipo Caractere):
-      MV_XAPRTAB - tabela de leitura (opcional; padrão
-                   PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_DOC_FOR_APPROVAL)
-      MV_XAPRNTR - natureza dos títulos a receber (SE1) - obrigatório
-      MV_XAPRNTP - natureza dos títulos a pagar (SE2) - obrigatório
-      MV_XAPRBCO - banco dos títulos de adiantamento (RA e PA)
-      MV_XAPRAGE - agência desse banco
-      MV_XAPRCTA - conta desse banco
-                   (os três de banco são obrigatórios só para RA/PA
-                   e precisam existir juntos na SA6)
+Info: Baixa automática dos títulos a receber (SE1) e a pagar (SE2)
+      compensados no SAP, conforme TOTVS_IF_RC_CLEAR_DOC, gerando log
+      Acha o título de dois jeitos:
+       - pela CT2_KEY (da CLEAR_DOC, do Key Map ou da ZZJ);
+       - linha sem CT2_KEY (documento do SAP): pelo BELNR (10 últimos
+         caracteres do SAP_KEY_CLRED) -> prefixo MV_XAPRPRF (padrão SAP)
+         + 9 últimos dígitos do BELNR, igual ao GLHSAP03.
+      CLEARED = 'N' (compensação cancelada no SAP) ainda não é tratado:
+      a linha é pulada e aparece no resumo.
 ************************************************************************/
-
-/*
-+-------------------        GLHSAP04      -------------------------+
-| Gravacao generica de titulos a receber (SE1) e a pagar (SE2).     |
-|                                                                    |
-| Como funciona:                                                     |
-|  - GrvTitRec() grava um titulo a receber pela rotina padrao       |
-|    FINA040 (MsExecAuto).                                           |
-|  - GrvTitPag() grava um titulo a pagar pela rotina padrao         |
-|    FINA050 (MsExecAuto).                                           |
-|  - As duas recebem os dados num array simples, conferem se o      |
-|    cliente/fornecedor e a natureza existem, e devolvem o erro     |
-|    em texto quando a gravacao falha.                               |
-|  - Nao tem nada fixo de cliente: usa so campos padrao TOTVS,      |
-|    entao funciona em qualquer base Protheus.                       |
-|                                                                    |
-| Rotinas:                                                           |
-|  - U_GLHSAP04 : job que le a TOTVS_IF_RC_DOC_FOR_APPROVAL e grava |
-|                 os titulos (PREPARADO, ainda nao testado).        |
-|  - U_JGLHSAP04 : grava DADOS DE TESTE (rodar pelo menu/formulas).  |
-|                                                                    |
-| Parametros (SX6) do job - se nao existirem, usa o valor padrao:   |
-|  MV_XAPRTAB - tabela de leitura                                    |
-|  MV_XAPRNTR - natureza dos titulos a receber (sem padrao)          |
-|  MV_XAPRNTP - natureza dos titulos a pagar   (sem padrao)          |
-|  MV_XAPRBCO / MV_XAPRAGE / MV_XAPRCTA - banco, agencia e conta     |
-|               usados nos titulos RA (receber) e PA (pagar)         |
-|                                                                    |
-| Controle do que ja foi lido (coluna STATUS da tabela):            |
-|  vazio = pendente | 'S' = titulo gravado | 'E' = erro              |
-|  Para reprocessar uma linha com erro, volte o STATUS para vazio.  |
-|                                                                    |
-| Chave do titulo: vem do campo CT2_KEY da tabela, no formato        |
-|  REC: E1_FILIAL+E1_CLIENTE+E1_LOJA+E1_PREFIXO+E1_NUM+E1_PARCELA+   |
-|       E1_TIPO                                                      |
-|  PAY: E2_FILIAL+E2_PREFIXO+E2_NUM+E2_PARCELA+E2_TIPO+E2_FORNECE+   |
-|       E2_LOJA                                                      |
-+--------------------------------------------------------------------+
-*/
-
-#Define TAB_APR "PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_DOC_FOR_APPROVAL"
-
-User Function JGLHSAP04()
-
-	Local aRec  := {}
-	Local aPag  := {}
-	Local cErro := ""
-	Local cMsg  := ""
-	Local lAbriuAmb := .F.
-
-	// Rodando direto pelo SmartClient (sem entrar no Protheus) o
-	// ambiente nao esta aberto: abre na empresa 01 / filial 01
-	If Select("SX2") == 0
-		RpcSetType(3)
-		RpcSetEnv("01", "01")
-		lAbriuAmb := .T.
-	EndIf
-
-	// ----------------------------------------------------------------
-	// DADOS DE TESTE - codigos que existem na base protheus_sap
-	// ----------------------------------------------------------------
-	aRec := { ;
-		{"E1_PREFIXO", "TST"                }, ;
-		{"E1_NUM"    , "000000001"          }, ;
-		{"E1_PARCELA", " "                  }, ;
-		{"E1_TIPO"   , "DP"                 }, ;
-		{"E1_NATUREZ", "IRF"                }, ;
-		{"E1_CLIENTE", "000001"             }, ;
-		{"E1_LOJA"   , "01"                 }, ;
-		{"E1_EMISSAO", dDataBase            }, ;
-		{"E1_VENCTO" , dDataBase + 30       }, ;
-		{"E1_VALOR"  , 100.00               }, ;
-		{"E1_MOEDA"  , 1                    }, ;
-		{"E1_HIST"   , "TESTE GLHSAP04J"     }  ;
-	}
-
-	aPag := { ;
-		{"E2_PREFIXO", "TST"                }, ;
-		{"E2_NUM"    , "000000001"          }, ;
-		{"E2_PARCELA", " "                  }, ;
-		{"E2_TIPO"   , "DP"                 }, ;
-		{"E2_NATUREZ", "IRF"                }, ;
-		{"E2_FORNECE", "000010"             }, ;
-		{"E2_LOJA"   , "01"                 }, ;
-		{"E2_EMISSAO", dDataBase            }, ;
-		{"E2_VENCTO" , dDataBase + 30       }, ;
-		{"E2_VALOR"  , 200.00               }, ;
-		{"E2_MOEDA"  , 1                    }, ;
-		{"E2_HIST"   , "TESTE GLHSAP04J"     }  ;
-	}
-
-	// ---------- Contas a receber ----------
-	cErro := ""
-	If GrvTitRec(aRec, @cErro)
-		cMsg += "SE1 - titulo a receber gravado." + CRLF
-	Else
-		cMsg += "SE1 - ERRO: " + cErro + CRLF
-	EndIf
-
-	// ---------- Contas a pagar ----------
-	cErro := ""
-	If GrvTitPag(aPag, @cErro)
-		cMsg += "SE2 - titulo a pagar gravado." + CRLF
-	Else
-		cMsg += "SE2 - ERRO: " + cErro + CRLF
-	EndIf
-
-	ConOut("[GLHSAP04J] " + StrTran(cMsg, CRLF, " | "))
-	MsgInfo(cMsg, "GLHSAP04J")
-
-	If lAbriuAmb
-		RpcClearEnv()
-	EndIf
-
-Return
-
-/*
-GLHSAP04 - Job: le a tabela de APPROVAL e grava os titulos
-Pode rodar pelo Schedule (empresa/filial chegam no aParam)
-*/
 User Function GLHSAP04(aParam)
 
-	Local cEmpresa   := "01"     // Empresa (usado se nao vier do Schedule)
-	Local cFilialEmp := "01"     // Filial  (usado se nao vier do Schedule)
-	Local lAbriuAmb  := .F.
-	Local aLinhas    := {}
-	Local aDados     := {}
-	Local cErro      := ""
-	Local lOk        := .F.
-	Local nI         := 0
-	Local nOk        := 0
-	Local nErro      := 0
-	Local cTabTit    := ""
-	Local nRecTit    := 0
-	Local aEnvio     := {}
+    Local aBaixa   := {}
+    Local cTemp    := ""
+    Local cQuery   := ""
+    Local aArea    := {}
+    Local cType    := ""
+    Local cQryKey  := ""
+    Local cAliasKey:= GetNextAlias()
+    Local cChave   := ""
+    Local cChaveLog:= ""
+    Local cPrefSap := ""
+    Local cNumSap  := ""
+    Local cBelnr   := ""
+    Local cLog     := ""
+    Local cErro    := ""
+    Local aErro    := {}
+    Local nI       := 0
+    Local lAchou   := .F.
+    Local lOk      := .F.
+    Local cFilBkp  := ""
+    Local cEmpresa   := "01"     // Empresa (usado se nao vier do Schedule)
+    Local cFilialEmp := "01"     // Filial  (usado se nao vier do Schedule)
+    Local lAbriuAmb  := .F.
+    Local aPergAnt   := {}
 
-	// Quando roda pelo Schedule, empresa e filial chegam no aParam
-	If ValType(aParam) == "A" .And. Len(aParam) >= 2
-		cEmpresa   := aParam[1]
-		cFilialEmp := aParam[2]
-	EndIf
+    //Conta usada na baixa (preenchidas depois de abrir o ambiente)
+    Local cBcoRec  := ""
+    Local cAgeRec  := ""
+    Local cCtaRec  := ""
+    Local cBcoPag  := ""
+    Local cAgePag  := ""
+    Local cCtaPag  := ""
+    Local cHistBx  := ""
 
-	// So abre o ambiente se ainda nao estiver aberto
-	If Select("SX2") == 0
-		RpcSetType(3)
-		RpcSetEnv(cEmpresa, cFilialEmp)
-		lAbriuAmb := .T.
-	EndIf
+    Private lMsErroAuto    := .F.
+    Private lMsHelpAuto    := .T.   //Erro do ExecAuto vai para o log, sem abrir Help na tela
+    Private lAutoErrNoFile := .T.
 
-	// Impede que duas execucoes do job rodem ao mesmo tempo
-	If !LockByName("GLHSAP04", .F., .F.)
-		ConOut("[GLHSAP04] Ja existe uma execucao em andamento. Saindo.")
-		If lAbriuAmb
-			RpcClearEnv()
-		EndIf
-		Return
-	EndIf
+    //Quando roda pelo Schedule, empresa e filial chegam no aParam
+    If ValType(aParam) == "A" .And. Len(aParam) >= 2
+        cEmpresa   := aParam[1]
+        cFilialEmp := aParam[2]
+    EndIf
 
-	ConOut("[GLHSAP04] Inicio: " + DtoC(Date()) + " " + Time())
+    //Só abre o ambiente se ainda não estiver aberto (rodando direto pelo SmartClient ou job)
+    If Select("SX2") == 0
+        RpcSetType(3)
+        RpcSetEnv(cEmpresa, cFilialEmp)
+        lAbriuAmb := .T.
+    EndIf
 
-	// 1) Linhas pendentes da tabela de APPROVAL
-	aLinhas := LeAprov()
-	ConOut("[GLHSAP04] Linhas pendentes: " + cValToChar(Len(aLinhas)))
+    aArea   := GetArea()
+    cFilBkp := cFilAnt
 
-	// 2) Grava um titulo por linha
-	For nI := 1 To Len(aLinhas)
+    //Conta usada na baixa (parâmetros com CX1 como padrão, cliente pode trocar no Configurador)
+    cBcoRec := SuperGetMV("MV_XSAPBCR", .F., "CX1")                    //Banco baixa a receber
+    cAgeRec := SuperGetMV("MV_XSAPAGR", .F., "00001")                  //Agência baixa a receber
+    cCtaRec := SuperGetMV("MV_XSAPCTR", .F., "0000000001")             //Conta baixa a receber
+    cBcoPag := SuperGetMV("MV_XSAPBCP", .F., "CX1")                    //Banco baixa a pagar
+    cAgePag := SuperGetMV("MV_XSAPAGP", .F., "00001")                  //Agência baixa a pagar
+    cCtaPag := SuperGetMV("MV_XSAPCTP", .F., "0000000001")             //Conta baixa a pagar
+    cHistBx := SuperGetMV("MV_XSAPHIS", .F., "BAIXA COMPENSACAO SAP")  //Histórico da baixa
 
-		cErro := ""
+    cTemp := GetNextAlias()
 
-		If aLinhas[nI][3] == "REC"
-			aDados := MapeiaSE1(aLinhas[nI], @cErro)
-			lOk    := Empty(cErro) .And. GrvTitRec(aDados, @cErro)
-		Else
-			aDados := MapeiaSE2(aLinhas[nI], @cErro)
-			lOk    := Empty(cErro) .And. GrvTitPag(aDados, @cErro)
-		EndIf
+    //Abre a ZZJ pelo Protheus antes da query: na primeira vez, isso cria a tabela física
+    DbSelectArea("ZZJ")
 
-		If lOk
-			nOk++
-			MarcaAprov(aLinhas[nI][1], aLinhas[nI][2], "S")
-		Else
-			nErro++
-			MarcaAprov(aLinhas[nI][1], aLinhas[nI][2], "E")
-			ConOut("[GLHSAP04] ERRO " + aLinhas[nI][1] + "/" + aLinhas[nI][2] + ": " + cErro)
-		EndIf
+    //Chaves compensadas no SAP com o tipo do documento enviado (REC/PAY)
+    //Tabelas ficam no banco PROTHEUS_SAP_EAI, por isso o nome completo (banco.dbo.tabela)
+    //COLLATE DATABASE_DEFAULT: a ZZJ fica no banco do Protheus, que pode ter outra collation
+    //
+    //Chave do título (CT2_KEY), nesta ordem:
+    // 1) CT2_KEY da própria CLEAR_DOC
+    // 2) CT2_KEY do Key Map (TOTVS_IF_RC_DOC_MAPPING), pela chave do SAP (SAP_KEY_CLRED = SAP_KEY)
+    // 3) CT2_KEY da ZZJ (o que nós enviamos), pela chave do TOTVS (IFNUM):
+    //    TOTVS_KEY_CLRED da CLEAR_DOC ou TOTVS_KEY do Key Map
+    // 4) Se nada achar: fica vazia e o título é procurado por prefixo SAP + BELNR (mais abaixo)
+    cQryKey := "SELECT DISTINCT "
+    cQryKey += "  CT2_KEY  = K.CHAVE, "
+    cQryKey += "  SAPCLRED = ISNULL(RTRIM(RC.SAP_KEY_CLRED), ''), "
+    cQryKey += "  CLEARED  = ISNULL(RTRIM(RC.CLEARED), ''), "
+    //Tipo (REC/PAY): primeiro da For approval (mais seguro); se não tiver, da ZZJ (o que nós enviamos)
+    cQryKey += "  TIPO = COALESCE(NULLIF(RTRIM(SD.TYPE), ''), NULLIF(RTRIM(ZJ.ZZJ_TYPE), ''), NULLIF(RTRIM(ZT.ZZJ_TYPE), ''), '') "
+    cQryKey += "FROM PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_CLEAR_DOC RC "
+    //Key Map pela chave do SAP
+    cQryKey += "LEFT JOIN PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_DOC_MAPPING DM "
+    cQryKey += "       ON DM.SAP_KEY = RC.SAP_KEY_CLRED AND ISNULL(RC.SAP_KEY_CLRED, '') <> '' "
+    //ZZJ pela chave do TOTVS (IFNUM)
+    cQryKey += "OUTER APPLY (SELECT TOP 1 Z.ZZJ_CT2KEY, Z.ZZJ_TYPE FROM " + RetSqlName("ZZJ") + " Z "
+    cQryKey += "             WHERE Z.ZZJ_IFNUM = COALESCE(NULLIF(RTRIM(RC.TOTVS_KEY_CLRED), ''), NULLIF(RTRIM(DM.TOTVS_KEY), '')) COLLATE DATABASE_DEFAULT "
+    cQryKey += "               AND Z.D_E_L_E_T_ = ' ') ZT "
+    //Chave final (sem LTRIM: começa pela filial, que pode ser em branco)
+    cQryKey += "CROSS APPLY (SELECT CHAVE = COALESCE( "
+    cQryKey += "                 NULLIF(RTRIM(RC.CT2_KEY), '') COLLATE DATABASE_DEFAULT, "
+    cQryKey += "                 NULLIF(RTRIM(DM.CT2_KEY), '') COLLATE DATABASE_DEFAULT, "
+    cQryKey += "                 NULLIF(RTRIM(ZT.ZZJ_CT2KEY), '') COLLATE DATABASE_DEFAULT, '')) K "
+    cQryKey += "LEFT JOIN PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_DOC_FOR_APPROVAL SD "
+    cQryKey += "       ON SD.CT2_KEY COLLATE DATABASE_DEFAULT = K.CHAVE AND K.CHAVE <> '' "
+    cQryKey += "LEFT JOIN " + RetSqlName("ZZJ") + " ZJ ON ZJ.ZZJ_CT2KEY = K.CHAVE "
+    cQryKey += "      AND ZJ.D_E_L_E_T_ = ' ' AND K.CHAVE <> '' "
+    //Linha com chave do título ou com a chave do SAP (documento do SAP)
+    cQryKey += "WHERE ( K.CHAVE <> '' OR ISNULL(RC.SAP_KEY_CLRED, '') <> '' ) "
 
-		// Log na ZZL: 02 = Criar Receber / 03 = Criar Pagar
-		cTabTit := IIf(aLinhas[nI][3] == "REC", "SE1", "SE2")
-		nRecTit := IIf(lOk, (cTabTit)->(Recno()), 0)   // depois da inclusao a tabela fica no titulo novo
+    //Sem ChangeQuery: ele passa tudo para maiúsculo (DBO) e o banco não acha a tabela.
+    //A query já está em SQL Server, igual aos fontes GLHSAP03, GLHSAP05 e GLHSAP06
 
-		// O que foi enviado: linha da APPROVAL + campos do titulo
-		aEnvio := {{"IFNUM", aLinhas[nI][1]}, {"IFITM", aLinhas[nI][2]}}
-		aEval(aDados, {|x| aAdd(aEnvio, x)})
+    DbUseArea(.T.,"TOPCONN",TcGenQry(,,cQryKey),cAliasKey,.F.,.T.)
 
-		U_GLH08LOG(IIf(cTabTit == "SE1", "02", "03"), IIf(lOk, "1", "2"), ;
-		           IIf(lOk, "Titulo gravado com sucesso", cErro), ;
-		           cTabTit, xFilial(cTabTit), aLinhas[nI][4], nRecTit, ;
-		           aEnvio, ;
-		           IIf(lOk, "Titulo gravado com sucesso", cErro), "GLHSAP04")
+    While !(cAliasKey)->(Eof())
 
-	Next nI
+        //Só RTrim: a chave começa pela filial, que pode vir em branco (igual ao GLHSAP03)
+        cChave := RTrim((cAliasKey)->CT2_KEY)
+        cType  := Upper(AllTrim((cAliasKey)->TIPO))
+        cBelnr := ""
 
-	ConOut("[GLHSAP04] Fim: " + DtoC(Date()) + " " + Time() + ;
-	       " - Gravados: " + cValToChar(nOk) + " - Com erro: " + cValToChar(nErro))
+        //Documento do SAP (sem CT2_KEY): título = prefixo SAP + 9 últimos dígitos do BELNR
+        If Empty(cChave)
+            cBelnr   := Right(AllTrim((cAliasKey)->SAPCLRED), 10)
+            cPrefSap := PadR(AllTrim(SuperGetMV("MV_XAPRPRF", .F., "SAP")), TamSX3("E1_PREFIXO")[1])
+            cNumSap  := PadR(Right(cBelnr, TamSX3("E1_NUM")[1]), TamSX3("E1_NUM")[1])
 
-	UnLockByName("GLHSAP04", .F., .F.)
+            //Sem tipo: descobre se o título está na SE1 ou na SE2
+            If Empty(cType)
+                SE1->(DbSetOrder(1))   //E1_FILIAL+E1_PREFIXO+E1_NUM+E1_PARCELA+E1_TIPO
+                SE2->(DbSetOrder(1))   //E2_FILIAL+E2_PREFIXO+E2_NUM+E2_PARCELA+E2_TIPO+E2_FORNECE+E2_LOJA
+                If SE1->(DbSeek(xFilial("SE1") + cPrefSap + cNumSap))
+                    cType := "REC"
+                ElseIf SE2->(DbSeek(xFilial("SE2") + cPrefSap + cNumSap))
+                    cType := "PAY"
+                EndIf
+            EndIf
+        EndIf
 
-	If lAbriuAmb
-		RpcClearEnv()
-	EndIf
+        //Chave que aparece no log: CT2_KEY ou a chave do SAP
+        cChaveLog := IIf(Empty(cChave), AllTrim((cAliasKey)->SAPCLRED), cChave)
+
+        //Compensação cancelada no SAP: ainda não tratada, só avisa
+        If Upper(AllTrim((cAliasKey)->CLEARED)) == "N"
+            cLog += "CANCELAMENTO NAO TRATADO (CLEARED = N) - Registro: " + cChaveLog + CRLF
+            (cAliasKey)->(DbSkip())
+            Loop
+        EndIf
+
+        //REC = título a receber (SE1) / PAY = título a pagar (SE2)
+        If cType == "REC"
+
+            //Títulos a receber da chave que ainda possuem saldo
+            cQuery := "SELECT * FROM "+RetSqlName("SE1") + " "
+            If Empty(cChave)
+                cQuery += "WHERE E1_FILIAL = '" + xFilial("SE1") + "' AND E1_PREFIXO = '" + cPrefSap + "' AND E1_NUM = '" + cNumSap + "' "
+            Else
+                cQuery += "WHERE E1_FILIAL+E1_CLIENTE+E1_LOJA+E1_PREFIXO+E1_NUM+E1_PARCELA+E1_TIPO = '" + cChave + "' "
+            EndIf
+            cQuery += "AND E1_SALDO > 0 "
+            cQuery += "AND D_E_L_E_T_ <> '*' "
+
+             //Proteção para verificar se há dados já na tabela temporária
+            If Select(cTemp) > 0
+                (cTemp)->(DbCloseArea())
+                cTemp := GetNextAlias()
+            Endif
+                
+            //Conversão da query para a sintaxe do banco de dados do cliente
+            cQuery := ChangeQuery(cQuery)
+            
+            //Execução da query no banco de dados 
+            DbUseArea(.T.,"TOPCONN",TcGenQry(,,cQuery),cTemp,.F.,.T.)
+            
+            DbSelectArea(cTemp)
+
+            lAchou := .F.
+
+            While !(cTemp)->(Eof())
+
+                lAchou := .T.
+
+                aBaixa := {}
+
+                AAdd(aBaixa, {"E1_PREFIXO"  , (cTemp)->E1_PREFIXO, Nil})
+                AAdd(aBaixa, {"E1_NUM"      , (cTemp)->E1_NUM    , Nil})
+                AAdd(aBaixa, {"E1_PARCELA"  , (cTemp)->E1_PARCELA, Nil})
+                AAdd(aBaixa, {"E1_TIPO"     , (cTemp)->E1_TIPO   , Nil})
+                AAdd(aBaixa, {"E1_CLIENTE"  , (cTemp)->E1_CLIENTE, Nil})
+                AAdd(aBaixa, {"E1_LOJA"     , (cTemp)->E1_LOJA   , Nil})
+                //Baixa pelo saldo total, motivo NOR na conta dos parâmetros MV_XSAPBCR/AGR/CTR
+                AAdd(aBaixa, {"AUTMOTBX"    , "NOR"              , Nil})
+                AAdd(aBaixa, {"AUTBANCO"    , cBcoRec            , Nil})
+                AAdd(aBaixa, {"AUTAGENCIA"  , cAgeRec            , Nil})
+                AAdd(aBaixa, {"AUTCONTA"    , cCtaRec            , Nil})
+                AAdd(aBaixa, {"AUTDTBAIXA"  , dDataBase          , Nil})
+                AAdd(aBaixa, {"AUTDTCREDITO", dDataBase          , Nil})
+                AAdd(aBaixa, {"AUTHIST"     , cHistBx            , Nil})
+                AAdd(aBaixa, {"AUTJUROS"    , 0                  , Nil})
+                AAdd(aBaixa, {"AUTVALREC"   , (cTemp)->E1_SALDO  , Nil})
+
+                lMsErroAuto := .F.
+
+                //Posiciona na filial do título antes da baixa
+                If !Empty((cTemp)->E1_FILIAL)
+                    cFilAnt := (cTemp)->E1_FILIAL
+                EndIf
+
+                //Não contabiliza a baixa (a contabilidade da compensação fica no SAP)
+                //FIN070: MV_PAR01 = Mostra Lanc Contab / MV_PAR04 = Contabiliza On Line (2 = Não)
+                aPergAnt := AjustaPerg("FIN070", {{"MV_PAR01", 2}, {"MV_PAR04", 2}})
+
+                MSExecAuto({|x,y| Fina070(x,y)}, aBaixa, 3) //Operação a ser realizada (3 = Baixa, 5 = cancelamento, 6 = Exclusão)
+
+                //Volta as perguntas do usuário como estavam
+                AjustaPerg("FIN070", aPergAnt)
+
+                //Volta para a filial original
+                cFilAnt := cFilBkp
+
+                lOk   := !lMsErroAuto
+                cErro := ""
+
+                If lMsErroAuto
+                    aErro := GetAutoGRLog()
+                    For nI := 1 To Len(aErro)
+                        cErro += aErro[nI] + CRLF
+                    Next nI
+                    cLog += "ERRO - " + cType + " - Registro: " + cChaveLog + CRLF + cErro + CRLF
+                Else
+                    cLog += "OK   - " + cType + " - Baixa realizada com sucesso para o registro: " + cChaveLog + CRLF
+                EndIf
+
+                //Log na ZZL (04 = Baixa Receber)
+                U_GLH07LOG("04", IIf(lOk, "1", "2"), IIf(lOk, "Baixa realizada com sucesso", cErro), ;
+                           "SE1", (cTemp)->E1_FILIAL, cChaveLog, (cTemp)->R_E_C_N_O_, ;
+                           aBaixa, IIf(lOk, "Baixa realizada com sucesso", cErro), "GLHSAP04", .T.)
+
+                (cTemp)->(DbSkip())
+            EndDo
+
+            If !lAchou
+                cLog += "NAO ENCONTRADO - " + cType + " - Registro: " + cChaveLog + " (chave nao bate | titulo sem saldo | Já Baixado)" + CRLF
+
+                //Log na ZZL (04 = Baixa Receber)
+                U_GLH07LOG("04", "2", "Titulo nao encontrado (chave nao bate, sem saldo ou ja baixado)", ;
+                           "SE1", "", cChaveLog, 0, "", "", "GLHSAP04")
+            EndIf
+
+            (cTemp)->(DbCloseArea())
+
+        ElseIf cType == "PAY"
+
+            //Títulos a pagar da chave que ainda possuem saldo
+            cQuery := "SELECT * FROM " + RetSqlName("SE2") + " "
+            If Empty(cChave)
+                cQuery += "WHERE E2_FILIAL = '" + xFilial("SE2") + "' AND E2_PREFIXO = '" + cPrefSap + "' AND E2_NUM = '" + cNumSap + "' "
+            Else
+                cQuery += "WHERE E2_FILIAL+E2_PREFIXO+E2_NUM+E2_PARCELA+E2_TIPO+E2_FORNECE+E2_LOJA = '" + cChave + "' "
+            EndIf
+            cQuery += "AND E2_SALDO > 0 "
+            cQuery += "AND D_E_L_E_T_ <> '*' "
+
+             //Proteção para verificar se há dados já na tabela temporária
+            If Select(cTemp) > 0
+                (cTemp)->(DbCloseArea())
+                cTemp := GetNextAlias()
+            Endif
+                
+            //Conversão da query para a sintaxe do banco de dados do cliente
+            cQuery := ChangeQuery(cQuery)
+            
+            //Execução da query no banco de dados 
+            DbUseArea(.T.,"TOPCONN",TcGenQry(,,cQuery),cTemp,.F.,.T.)
+            
+            DbSelectArea(cTemp)
+
+            lAchou := .F.
+
+            While !(cTemp)->(Eof())
+
+                lAchou := .T.
+
+                aBaixa := {}
+
+                AAdd(aBaixa, {"E2_PREFIXO"  , (cTemp)->E2_PREFIXO, Nil})
+                AAdd(aBaixa, {"E2_NUM"      , (cTemp)->E2_NUM    , Nil})
+                AAdd(aBaixa, {"E2_PARCELA"  , (cTemp)->E2_PARCELA, Nil})
+                AAdd(aBaixa, {"E2_TIPO"     , (cTemp)->E2_TIPO   , Nil})
+                AAdd(aBaixa, {"E2_FORNECE"  , (cTemp)->E2_FORNECE, Nil})
+                AAdd(aBaixa, {"E2_LOJA"     , (cTemp)->E2_LOJA   , Nil})
+                //Baixa pelo saldo total, motivo DEB na conta dos parâmetros MV_XSAPBCP/AGP/CTP
+                AAdd(aBaixa, {"AUTMOTBX"    , "DEB"              , Nil})
+                AAdd(aBaixa, {"AUTBANCO"    , cBcoPag            , Nil})
+                AAdd(aBaixa, {"AUTAGENCIA"  , cAgePag            , Nil})
+                AAdd(aBaixa, {"AUTCONTA"    , cCtaPag            , Nil})
+                AAdd(aBaixa, {"AUTDTBAIXA"  , dDataBase          , Nil})
+                AAdd(aBaixa, {"AUTDTDEB"    , dDataBase          , Nil})
+                AAdd(aBaixa, {"AUTHIST"     , cHistBx            , Nil})
+                AAdd(aBaixa, {"AUTJUROS"    , 0                  , Nil})
+                AAdd(aBaixa, {"AUTVLRPG"    , (cTemp)->E2_SALDO  , Nil})
+
+                lMsErroAuto := .F.
+
+                //Posiciona na filial do título antes da baixa
+                If !Empty((cTemp)->E2_FILIAL)
+                    cFilAnt := (cTemp)->E2_FILIAL
+                EndIf
+
+                //Não contabiliza a baixa (a contabilidade da compensação fica no SAP)
+                //No FINA080 isso vai na própria chamada (TDN): 5º parâmetro = mostra lançamento,
+                //6º parâmetro = contabiliza on-line. Os dois .F.
+
+                MSExecAuto({|a,b,c,d,e,f| Fina080(a,b,c,d,e,f)}, aBaixa, 3, , , .F., .F.) //Operação a ser realizada (3 = Baixa, 5 = cancelamento, 6 = Exclusão)
+
+                //Volta para a filial original
+                cFilAnt := cFilBkp
+
+                lOk   := !lMsErroAuto
+                cErro := ""
+
+                If lMsErroAuto
+                    aErro := GetAutoGRLog()
+                    For nI := 1 To Len(aErro)
+                        cErro += aErro[nI] + CRLF
+                    Next nI
+                    cLog += "ERRO - " + cType + " - Registro: " + cChaveLog + CRLF + cErro + CRLF
+                Else
+                    cLog += "OK   - " + cType + " - Baixa realizada com sucesso para o registro: " + cChaveLog + CRLF
+                EndIf
+
+                //Log na ZZL (05 = Baixa Pagar)
+                U_GLH07LOG("05", IIf(lOk, "1", "2"), IIf(lOk, "Baixa realizada com sucesso", cErro), ;
+                           "SE2", (cTemp)->E2_FILIAL, cChaveLog, (cTemp)->R_E_C_N_O_, ;
+                           aBaixa, IIf(lOk, "Baixa realizada com sucesso", cErro), "GLHSAP04", .T.)
+
+                (cTemp)->(DbSkip())
+            EndDo
+
+            If !lAchou
+                cLog += "NAO ENCONTRADO - " + cType + " - Registro: " + cChaveLog + " (chave nao bate ou titulo sem saldo | Já Baixado)" + CRLF
+
+                //Log na ZZL (05 = Baixa Pagar)
+                U_GLH07LOG("05", "2", "Titulo nao encontrado (chave nao bate, sem saldo ou ja baixado)", ;
+                           "SE2", "", cChaveLog, 0, "", "", "GLHSAP04")
+            EndIf
+
+            (cTemp)->(DbCloseArea())
+
+        Else
+
+            cLog += "TIPO INVALIDO OU TITULO NAO ENCONTRADO - [" + cType + "] - Registro: " + cChaveLog + CRLF
+
+        Endif
+
+        (cAliasKey)->(DbSkip())
+    EndDo
+
+    (cAliasKey)->(DbCloseArea())
+
+    RestArea(aArea)
+
+    If Empty(cLog)
+        cLog := "Nenhum registro encontrado para processar." + CRLF
+    EndIf
+
+    //Log fica gravado na ZZL; aqui só exibe o resumo em tela quando houver interface
+    If !IsBlind()
+        SHOWLOG(cLog)
+    EndIf
+
+    //Fecha o ambiente se foi aberto aqui
+    If lAbriuAmb
+        RpcClearEnv()
+    EndIf
 
 Return
 
 /*
-LeAprov - le as linhas pendentes da tabela de APPROVAL
-Cada linha vira um array, na ordem do SELECT:
- [1] IFNUM    [2] IFITM    [3] TYPE     [4] CT2_KEY  [5] CODCLI
- [6] ZZLOJC   [7] CODFOR   [8] ZZLOJF   [9] VALOR    [10] DUEDATE
- [11] DOCDATE [12] HIST    [13] MOEDA   [14] CODBAR
+AjustaPerg - muda os MV_PAR de uma pergunta (SX1) e devolve os
+valores anteriores, para restaurar depois chamando de novo com eles.
+Grava no profile do usuário (SetMVValue), porque a rotina padrão
+(FINA070/FINA080) lê a pergunta de novo e ignoraria só a variável.
+aPars: { {"MV_PAR04", 2}, ... }
 */
-Static Function LeAprov()
+Static Function AjustaPerg(cPerg, aPars)
 
-	Local cTabela := AllTrim(SuperGetMV("MV_XAPRTAB", .F., TAB_APR))
-	Local cQry    := ""
-	Local cAlias  := GetNextAlias()
-	Local aRet    := {}
+    Local aAnt := {}
+    Local nI   := 0
 
-	cQry := "SELECT " + CRLF
-	cQry += "  IFNUM   = LTRIM(RTRIM(IFNUM)), " + CRLF
-	cQry += "  IFITM   = LTRIM(RTRIM(IFITM)), " + CRLF
-	cQry += "  TIPO    = LTRIM(RTRIM([TYPE])), " + CRLF
-	// Sem LTRIM: a chave comeca pela filial, que pode ser em branco
-	cQry += "  CT2KEY  = ISNULL(RTRIM(CT2_KEY), ''), " + CRLF
-	cQry += "  CODCLI  = ISNULL(LTRIM(RTRIM(CODCLI)), ''), " + CRLF
-	cQry += "  ZZLOJC  = ISNULL(LTRIM(RTRIM(ZZLOJC)), ''), " + CRLF
-	cQry += "  CODFOR  = ISNULL(LTRIM(RTRIM(CODFOR)), ''), " + CRLF
-	cQry += "  ZZLOJF  = ISNULL(LTRIM(RTRIM(ZZLOJF)), ''), " + CRLF
-	cQry += "  VALOR   = ISNULL(VALOR, 0), " + CRLF
-	cQry += "  DUEDATE = ISNULL(CONVERT(VARCHAR(8), DUEDATE, 112), ''), " + CRLF
-	cQry += "  DOCDATE = ISNULL(CONVERT(VARCHAR(8), DOCDATE, 112), ''), " + CRLF
-	cQry += "  HIST    = ISNULL(LTRIM(RTRIM(HIST)), ''), " + CRLF
-	cQry += "  MOEDA   = ISNULL(LTRIM(RTRIM(MOEDA)), ''), " + CRLF
-	cQry += "  CODBAR  = ISNULL(LTRIM(RTRIM(CODBAR)), '') " + CRLF
-	cQry += "FROM " + cTabela + " " + CRLF
-	cQry += "WHERE ISNULL([STATUS], '') = '' " + CRLF
-	// VERIFICAR: um titulo por documento. O lado do cliente/fornecedor
-	// e o debito no receber (DC = 1) e o credito no pagar (DC = 2)
-	cQry += "  AND ISNULL(CT2_KEY, '') <> '' " + CRLF
-	cQry += "  AND ( ([TYPE] = 'REC' AND DC = '1') " + CRLF
-	cQry += "     OR ([TYPE] = 'PAY' AND DC = '2') ) " + CRLF
-	cQry += "ORDER BY IFNUM, IFITM "
+    //Carrega os valores atuais da pergunta
+    Pergunte(cPerg, .F.)
 
-	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
+    For nI := 1 To Len(aPars)
+        aAdd(aAnt, {aPars[nI][1], &(aPars[nI][1])})
+        SetMVValue(cPerg, aPars[nI][1], aPars[nI][2])
+    Next nI
 
-	While !(cAlias)->(Eof())
-		aAdd(aRet, { ;
-			(cAlias)->IFNUM  , (cAlias)->IFITM  , (cAlias)->TIPO   , (cAlias)->CT2KEY , ;
-			(cAlias)->CODCLI , (cAlias)->ZZLOJC , (cAlias)->CODFOR , (cAlias)->ZZLOJF , ;
-			(cAlias)->VALOR  , (cAlias)->DUEDATE, (cAlias)->DOCDATE, (cAlias)->HIST   , ;
-			(cAlias)->MOEDA  , (cAlias)->CODBAR  ;
-		})
-		(cAlias)->(DbSkip())
-	EndDo
-
-	(cAlias)->(DbCloseArea())
-
-Return aRet
-
-/*
-MapeiaSE1 - monta os dados do titulo a receber a partir de uma linha
-*/
-Static Function MapeiaSE1(aLin, cErro)
-
-	Local aDados   := {}
-	Local cNaturez := AllTrim(SuperGetMV("MV_XAPRNTR", .F., ""))
-	Local aChave   := {}
-
-	If Empty(cNaturez)
-		cErro := "Parametro MV_XAPRNTR (natureza a receber) nao preenchido."
-		Return aDados
-	EndIf
-
-	// E1_FILIAL+E1_CLIENTE+E1_LOJA+E1_PREFIXO+E1_NUM+E1_PARCELA+E1_TIPO
-	aChave := QuebraChave(aLin[4], {"E1_FILIAL", "E1_CLIENTE", "E1_LOJA", "E1_PREFIXO", ;
-	                                "E1_NUM", "E1_PARCELA", "E1_TIPO"}, @cErro)
-	If !Empty(cErro)
-		Return {}
-	EndIf
-
-	If aChave[1] <> xFilial("SE1")
-		cErro := "Filial da chave (" + aChave[1] + ") diferente da filial do job (" + xFilial("SE1") + ")."
-		Return {}
-	EndIf
-
-	aDados := { ;
-		{"E1_PREFIXO", aChave[4]                                   }, ;
-		{"E1_NUM"    , aChave[5]                                   }, ;
-		{"E1_PARCELA", aChave[6]                                   }, ;
-		{"E1_TIPO"   , aChave[7]                                   }, ;
-		{"E1_NATUREZ", cNaturez                                    }, ;
-		{"E1_CLIENTE", aChave[2]                                   }, ;
-		{"E1_LOJA"   , aChave[3]                                   }, ;
-		{"E1_EMISSAO", DataAprov(aLin[11], dDataBase)              }, ;
-		{"E1_VENCTO" , DataAprov(aLin[10], dDataBase)              }, ;
-		{"E1_VALOR"  , aLin[9]                                     }, ;
-		{"E1_MOEDA"  , MoedaAprov(aLin[13])                        }, ;
-		{"E1_HIST"   , Left(aLin[12], TamSX3("E1_HIST")[1])        }  ;
-	}
-
-Return aDados
-
-/*
-MapeiaSE2 - monta os dados do titulo a pagar a partir de uma linha
-*/
-Static Function MapeiaSE2(aLin, cErro)
-
-	Local aDados   := {}
-	Local cNaturez := AllTrim(SuperGetMV("MV_XAPRNTP", .F., ""))
-	Local aChave   := {}
-
-	If Empty(cNaturez)
-		cErro := "Parametro MV_XAPRNTP (natureza a pagar) nao preenchido."
-		Return aDados
-	EndIf
-
-	// E2_FILIAL+E2_PREFIXO+E2_NUM+E2_PARCELA+E2_TIPO+E2_FORNECE+E2_LOJA
-	aChave := QuebraChave(aLin[4], {"E2_FILIAL", "E2_PREFIXO", "E2_NUM", "E2_PARCELA", ;
-	                                "E2_TIPO", "E2_FORNECE", "E2_LOJA"}, @cErro)
-	If !Empty(cErro)
-		Return {}
-	EndIf
-
-	If aChave[1] <> xFilial("SE2")
-		cErro := "Filial da chave (" + aChave[1] + ") diferente da filial do job (" + xFilial("SE2") + ")."
-		Return {}
-	EndIf
-
-	aDados := { ;
-		{"E2_PREFIXO", aChave[2]                                   }, ;
-		{"E2_NUM"    , aChave[3]                                   }, ;
-		{"E2_PARCELA", aChave[4]                                   }, ;
-		{"E2_TIPO"   , aChave[5]                                   }, ;
-		{"E2_NATUREZ", cNaturez                                    }, ;
-		{"E2_FORNECE", aChave[6]                                   }, ;
-		{"E2_LOJA"   , aChave[7]                                   }, ;
-		{"E2_EMISSAO", DataAprov(aLin[11], dDataBase)              }, ;
-		{"E2_VENCTO" , DataAprov(aLin[10], dDataBase)              }, ;
-		{"E2_VALOR"  , aLin[9]                                     }, ;
-		{"E2_MOEDA"  , MoedaAprov(aLin[13])                        }, ;
-		{"E2_HIST"   , Left(aLin[12], TamSX3("E2_HIST")[1])        }  ;
-	}
-
-	// Codigo de barras, se veio
-	If !Empty(aLin[14])
-		aAdd(aDados, {"E2_CODBAR", aLin[14]})
-	EndIf
-
-Return aDados
-
-/*
-QuebraChave - separa a chave (CT2_KEY) nos campos informados,
-usando o tamanho de cada campo no dicionario (SX3). Assim funciona
-em qualquer base, mesmo com tamanhos de campo diferentes.
-*/
-Static Function QuebraChave(cChave, aCampos, cErro)
-
-	Local aRet    := {}
-	Local nPos    := 1
-	Local nTam    := 0
-	Local nTotal  := 0
-	Local nI      := 0
-
-	For nI := 1 To Len(aCampos)
-		nTotal += TamSX3(aCampos[nI])[1]
-	Next nI
-
-	// A coluna CT2_KEY tem 200 posicoes, e a query devolve o campo
-	// completado com espacos ate esse tamanho: tira os do fim
-	cChave := RTrim(cChave)
-
-	If Len(cChave) > nTotal
-		cErro := "CT2_KEY maior que o esperado (" + cValToChar(Len(cChave)) + ;
-		         " posicoes, esperado " + cValToChar(nTotal) + "): " + cChave
-		Return {}
-	EndIf
-
-	// O RTRIM do SQL pode ter cortado os brancos do fim: completa
-	cChave := PadR(cChave, nTotal)
-
-	For nI := 1 To Len(aCampos)
-		nTam := TamSX3(aCampos[nI])[1]
-		aAdd(aRet, SubStr(cChave, nPos, nTam))
-		nPos += nTam
-	Next nI
-
-Return aRet
-
-/*
-DataAprov - converte AAAAMMDD em data; se vier vazio usa o padrao
-*/
-Static Function DataAprov(cData, dPadrao)
-Return IIf(Empty(cData), dPadrao, StoD(cData))
-
-/*
-MoedaAprov - converte a moeda do SAP no numero da moeda do Protheus
-VERIFICAR: hoje tudo vai como moeda 1 (BRL)
-*/
-Static Function MoedaAprov(cMoeda)
-
-	Local nMoeda := 1
-
-	If !Empty(cMoeda) .And. Upper(cMoeda) <> "BRL"
-		ConOut("[GLHSAP04] Moeda " + cMoeda + " ainda nao tratada. Gravando como moeda 1.")
-	EndIf
-
-Return nMoeda
-
-/*
-MarcaAprov - grava o STATUS da linha lida (S = gravou / E = erro)
-*/
-Static Function MarcaAprov(cIfNum, cIfItm, cStatus)
-
-	Local cTabela := AllTrim(SuperGetMV("MV_XAPRTAB", .F., TAB_APR))
-	Local cSql    := ""
-
-	cSql := "UPDATE " + cTabela + " " + ;
-	        "SET [STATUS] = '" + cStatus + "', " + ;
-	        "    LASTDATE = '" + DtoS(Date()) + "', " + ;
-	        "    LASTTIME = '" + StrTran(Time(), ":", "") + "' " + ;
-	        "WHERE IFNUM = '" + cIfNum + "' AND IFITM = '" + cIfItm + "' "
-
-	If TcSqlExec(cSql) < 0
-		ConOut("[GLHSAP04] ERRO ao gravar STATUS: " + TcSqlError())
-	EndIf
-
-Return
-
-/*
-GrvTitRec - grava UM titulo a receber (SE1) pela FINA040
-aDados : array { {"CAMPO", valor}, ... }
-cErro  : (por referencia) mensagem de erro, quando falhar
-Retorno: .T. gravou / .F. nao gravou
-*/
-Static Function GrvTitRec(aDados, cErro)
-
-	Local aArea    := GetArea()
-	Local cFilSE1  := xFilial("SE1")
-	Local cPrefixo := PadR(PegaVal(aDados, "E1_PREFIXO", ""), TamSX3("E1_PREFIXO")[1])
-	Local cNumero  := PadR(PegaVal(aDados, "E1_NUM"    , ""), TamSX3("E1_NUM")[1])
-	Local cParcela := PadR(PegaVal(aDados, "E1_PARCELA", ""), TamSX3("E1_PARCELA")[1])
-	Local cTipo    := PadR(PegaVal(aDados, "E1_TIPO"   , ""), TamSX3("E1_TIPO")[1])
-	Local cCliente := PadR(PegaVal(aDados, "E1_CLIENTE", ""), TamSX3("E1_CLIENTE")[1])
-	Local cLoja    := PadR(PegaVal(aDados, "E1_LOJA"   , ""), TamSX3("E1_LOJA")[1])
-	Local cNaturez := PadR(PegaVal(aDados, "E1_NATUREZ", ""), TamSX3("E1_NATUREZ")[1])
-	Local lRet     := .F.
-	Local aAuto    := {}
-
-	Private lMsErroAuto    := .F.
-	Private lMsHelpAuto    := .T.
-	Private lAutoErrNoFile := .T.
-
-	// 1) Confere o que precisa existir antes de chamar a rotina padrao
-	SA1->(DbSetOrder(1))   // A1_FILIAL + A1_COD + A1_LOJA
-	If !SA1->(DbSeek(xFilial("SA1") + cCliente + cLoja))
-		cErro := "Cliente " + AllTrim(cCliente) + "/" + AllTrim(cLoja) + " nao existe na SA1."
-		RestArea(aArea)
-		Return .F.
-	EndIf
-
-	SED->(DbSetOrder(1))   // ED_FILIAL + ED_CODIGO
-	If !SED->(DbSeek(xFilial("SED") + cNaturez))
-		cErro := "Natureza " + AllTrim(cNaturez) + " nao existe na SED."
-		RestArea(aArea)
-		Return .F.
-	EndIf
-
-	// 2) Nao grava de novo um titulo que ja existe
-	SE1->(DbSetOrder(1))   // E1_FILIAL + E1_PREFIXO + E1_NUM + E1_PARCELA + E1_TIPO
-	If SE1->(DbSeek(cFilSE1 + cPrefixo + cNumero + cParcela + cTipo))
-		cErro := "Titulo " + AllTrim(cPrefixo) + "/" + AllTrim(cNumero) + " ja existe na SE1."
-		RestArea(aArea)
-		Return .F.
-	EndIf
-
-	// 3) Monta os dados no formato do ExecAuto
-	aAuto := MontaAuto(aDados, "SE1")
-
-	// RA (recebimento antecipado) exige banco, agencia e conta
-	If AllTrim(cTipo) == "RA"
-		If !BancoAdt(@aAuto, "CBCOAUTO", "CAGEAUTO", "CCTAAUTO", @cErro)
-			RestArea(aArea)
-			Return .F.
-		EndIf
-	EndIf
-
-	// 4) Grava pela rotina padrao (3 = inclusao)
-	MsExecAuto({|x, y| FINA040(x, y)}, aAuto, 3)
-
-	If lMsErroAuto
-		cErro := LeErroAuto()
-	Else
-		lRet := .T.
-	EndIf
-
-	RestArea(aArea)
-
-Return lRet
-
-/*
-GrvTitPag - grava UM titulo a pagar (SE2) pela FINA050
-aDados : array { {"CAMPO", valor}, ... }
-cErro  : (por referencia) mensagem de erro, quando falhar
-Retorno: .T. gravou / .F. nao gravou
-*/
-Static Function GrvTitPag(aDados, cErro)
-
-	Local aArea    := GetArea()
-	Local cFilSE2  := xFilial("SE2")
-	Local cPrefixo := PadR(PegaVal(aDados, "E2_PREFIXO", ""), TamSX3("E2_PREFIXO")[1])
-	Local cNumero  := PadR(PegaVal(aDados, "E2_NUM"    , ""), TamSX3("E2_NUM")[1])
-	Local cParcela := PadR(PegaVal(aDados, "E2_PARCELA", ""), TamSX3("E2_PARCELA")[1])
-	Local cTipo    := PadR(PegaVal(aDados, "E2_TIPO"   , ""), TamSX3("E2_TIPO")[1])
-	Local cFornece := PadR(PegaVal(aDados, "E2_FORNECE", ""), TamSX3("E2_FORNECE")[1])
-	Local cLoja    := PadR(PegaVal(aDados, "E2_LOJA"   , ""), TamSX3("E2_LOJA")[1])
-	Local cNaturez := PadR(PegaVal(aDados, "E2_NATUREZ", ""), TamSX3("E2_NATUREZ")[1])
-	Local lRet     := .F.
-	Local aAuto    := {}
-
-	Private lMsErroAuto    := .F.
-	Private lMsHelpAuto    := .T.
-	Private lAutoErrNoFile := .T.
-
-	// 1) Confere o que precisa existir antes de chamar a rotina padrao
-	SA2->(DbSetOrder(1))   // A2_FILIAL + A2_COD + A2_LOJA
-	If !SA2->(DbSeek(xFilial("SA2") + cFornece + cLoja))
-		cErro := "Fornecedor " + AllTrim(cFornece) + "/" + AllTrim(cLoja) + " nao existe na SA2."
-		RestArea(aArea)
-		Return .F.
-	EndIf
-
-	SED->(DbSetOrder(1))   // ED_FILIAL + ED_CODIGO
-	If !SED->(DbSeek(xFilial("SED") + cNaturez))
-		cErro := "Natureza " + AllTrim(cNaturez) + " nao existe na SED."
-		RestArea(aArea)
-		Return .F.
-	EndIf
-
-	// 2) Nao grava de novo um titulo que ja existe
-	SE2->(DbSetOrder(1))   // E2_FILIAL + E2_PREFIXO + E2_NUM + E2_PARCELA + E2_TIPO + E2_FORNECE + E2_LOJA
-	If SE2->(DbSeek(cFilSE2 + cPrefixo + cNumero + cParcela + cTipo + cFornece + cLoja))
-		cErro := "Titulo " + AllTrim(cPrefixo) + "/" + AllTrim(cNumero) + " ja existe na SE2."
-		RestArea(aArea)
-		Return .F.
-	EndIf
-
-	// 3) Monta os dados no formato do ExecAuto
-	aAuto := MontaAuto(aDados, "SE2")
-
-	// PA (pagamento antecipado) exige banco, agencia e conta
-	If AllTrim(cTipo) == "PA"
-		If !BancoAdt(@aAuto, "AUTBANCO", "AUTAGENCIA", "AUTCONTA", @cErro)
-			RestArea(aArea)
-			Return .F.
-		EndIf
-	EndIf
-
-	// 4) Grava pela rotina padrao (3 = inclusao)
-	MsExecAuto({|x, y, z| FINA050(x, y, z)}, aAuto, , 3)
-
-	If lMsErroAuto
-		cErro := LeErroAuto()
-	Else
-		lRet := .T.
-	EndIf
-
-	RestArea(aArea)
-
-Return lRet
-
-/*
-BancoAdt - inclui banco, agencia e conta no ExecAuto dos titulos
-de adiantamento (RA no receber / PA no pagar).
-Os dados vem dos parametros MV_XAPRBCO, MV_XAPRAGE e MV_XAPRCTA
-e o banco precisa existir na SA6.
-*/
-Static Function BancoAdt(aAuto, cCpoBco, cCpoAge, cCpoCta, cErro)
-
-	Local cBanco   := PadR(AllTrim(SuperGetMV("MV_XAPRBCO", .F., "")), TamSX3("A6_COD")[1])
-	Local cAgencia := PadR(AllTrim(SuperGetMV("MV_XAPRAGE", .F., "")), TamSX3("A6_AGENCIA")[1])
-	Local cConta   := PadR(AllTrim(SuperGetMV("MV_XAPRCTA", .F., "")), TamSX3("A6_NUMCON")[1])
-
-	If Empty(cBanco) .Or. Empty(cAgencia) .Or. Empty(cConta)
-		cErro := "Parametros MV_XAPRBCO / MV_XAPRAGE / MV_XAPRCTA (banco do adiantamento) nao preenchidos."
-		Return .F.
-	EndIf
-
-	SA6->(DbSetOrder(1))   // A6_FILIAL + A6_COD + A6_AGENCIA + A6_NUMCON
-	If !SA6->(DbSeek(xFilial("SA6") + cBanco + cAgencia + cConta))
-		cErro := "Banco " + AllTrim(cBanco) + "/" + AllTrim(cAgencia) + "/" + AllTrim(cConta) + " nao existe na SA6."
-		Return .F.
-	EndIf
-
-	aAdd(aAuto, {cCpoBco, cBanco  , Nil})
-	aAdd(aAuto, {cCpoAge, cAgencia, Nil})
-	aAdd(aAuto, {cCpoCta, cConta  , Nil})
-
-Return .T.
-
-/*
-MontaAuto - transforma { {"CAMPO", valor} } no formato do ExecAuto
-{ {"CAMPO", valor, Nil} } e coloca na ordem do dicionario (SX3)
-*/
-Static Function MontaAuto(aDados, cAlias)
-
-	Local aAuto := {}
-	Local nI    := 0
-
-	For nI := 1 To Len(aDados)
-		aAdd(aAuto, {aDados[nI][1], aDados[nI][2], Nil})
-	Next nI
-
-Return FWVetByDic(aAuto, cAlias)
-
-/*
-PegaVal - devolve o valor de um campo do array de dados
-*/
-Static Function PegaVal(aDados, cCampo, xPadrao)
-
-	Local nPos := aScan(aDados, {|x| AllTrim(Upper(x[1])) == cCampo})
-
-Return IIf(nPos > 0, aDados[nPos][2], xPadrao)
-
-/*
-LeErroAuto - junta em texto o erro que o ExecAuto devolveu
-*/
-Static Function LeErroAuto()
-
-	Local aLog  := GetAutoGRLog()
-	Local cTxt  := ""
-	Local nI    := 0
-
-	For nI := 1 To Len(aLog)
-		cTxt += AllTrim(aLog[nI]) + " "
-	Next nI
-
-Return AllTrim(cTxt)
-
-/*
-SchedDef - permite cadastrar o job U_GLHSAP04 no Schedule (SIGACFG)
-*/
-Static Function SchedDef()
-
-	Local aParam := {}
-
-	// Tipo "P" = Processo, sem pergunte (SX1), sem alias, sem ordem
-	aParam := {"P", "PARAMDEF", "", {}, ""}
-
-Return aParam
+Return aAnt
