@@ -74,6 +74,7 @@ User Function GLHSAP02(aParam)
 	Local dDataDe    := CtoD("")
 	Local dDataAte   := CtoD("")
 	Local cResumo    := ""
+	Local aFiltro    := {"", "", "", ""}   // filial, tipo (REC/PAY), prefixo, número - vazio = todos
 
 	// Quando roda pelo Schedule, empresa e filial chegam no aParam
 	If ValType(aParam) == "A" .And. Len(aParam) >= 2
@@ -98,6 +99,11 @@ User Function GLHSAP02(aParam)
 	Else
 		aAdd(aPergs, {1, "Data de" , FirstDate(Date()), "", "", "", "", 50, .T.})
 		aAdd(aPergs, {1, "Data ate", LastDate(Date()) , "", "", "", "", 50, .T.})
+		// Filtros opcionais: em branco = todos
+		aAdd(aPergs, {1, "Filial"            , Space(TamSX3("CT2_FILIAL")[1]), "@!", "", "", "", 30, .F.})
+		aAdd(aPergs, {1, "Tipo (REC ou PAY)" , Space(3)                      , "@!", "", "", "", 30, .F.})
+		aAdd(aPergs, {1, "Prefixo do titulo" , Space(TamSX3("E2_PREFIXO")[1]), "@!", "", "", "", 30, .F.})
+		aAdd(aPergs, {1, "Numero do titulo"  , Space(TamSX3("E2_NUM")[1])    , "@!", "", "", "", 60, .F.})
 
 		If !ParamBox(aPergs, "Envio de lançamentos para o SAP", @aRet)
 			Return
@@ -110,6 +116,13 @@ User Function GLHSAP02(aParam)
 			MsgStop("A 'Data ate' não pode ser menor que a 'Data de'.", "GLHSAP02")
 			Return
 		EndIf
+
+		aFiltro := {AllTrim(aRet[3]), Upper(AllTrim(aRet[4])), AllTrim(aRet[5]), AllTrim(aRet[6])}
+
+		If !Empty(aFiltro[2]) .And. !(aFiltro[2] $ "REC|PAY")
+			MsgStop("Tipo deve ser REC, PAY ou em branco (todos).", "GLHSAP02")
+			Return
+		EndIf
 	EndIf
 
 	// Impede que duas execuções rodem ao mesmo tempo
@@ -120,9 +133,9 @@ User Function GLHSAP02(aParam)
 		EndIf
 	Else
 		If lJob
-			cResumo := Processa02(dDataDe, dDataAte)
+			cResumo := Processa02(dDataDe, dDataAte, aFiltro)
 		Else
-			FWMsgRun(, {|| cResumo := Processa02(dDataDe, dDataAte)}, "GLHSAP02", "Enviando lançamentos para o SAP...")
+			FWMsgRun(, {|| cResumo := Processa02(dDataDe, dDataAte, aFiltro)}, "GLHSAP02", "Enviando lançamentos para o SAP...")
 			MsgInfo(cResumo, "GLHSAP02")
 		EndIf
 		UnLockByName("GLHSAP02", .F., .F.)
@@ -138,7 +151,7 @@ Return
 Processa02 - lê a CT2, envia um documento (IFNUM) por vez e grava a ZZJ
 Retorno: texto com o resumo
 */
-Static Function Processa02(dDataDe, dDataAte)
+Static Function Processa02(dDataDe, dDataAte, aFiltro)
 
 	Local cAlias  := GetNextAlias()
 	Local cQry    := ""
@@ -165,7 +178,7 @@ Static Function Processa02(dDataDe, dDataAte)
 	// Abre a ZZJ pelo Protheus antes da query: na primeira vez, isso cria a tabela física
 	DbSelectArea("ZZJ")
 
-	cQry := QryCT2(dDataDe, dDataAte)
+	cQry := QryCT2(dDataDe, dDataAte, aFiltro)
 
 	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
 
@@ -226,11 +239,14 @@ Mesma regra do antigo GLHSAP02, mas só lê (sem INSERT) e pula o documento
 que já está na ZZJ como enviado (status 1).
 Tudo sai como texto: datas AAAAMMDD, valor com ponto decimal.
 */
-Static Function QryCT2(dDataDe, dDataAte)
+Static Function QryCT2(dDataDe, dDataAte, aFiltro)
 
 	Local cQry    := ""
 	// Prefixo dos títulos que nasceram no SAP (criados pelo GLHSAP03): não voltam para o SAP
 	Local cPrefSap := AllTrim(SuperGetMV("MV_XAPRPRF", .F., "SAP"))
+
+	// Filtros da tela (filial, tipo, prefixo, número). No job vem vazio = todos
+	Default aFiltro := {"", "", "", ""}
 
 	// ---------- Rastreamento contábil CT2 -> origem ----------
 	cQry := "WITH RASTRO AS ( " + CRLF
@@ -335,6 +351,19 @@ Static Function QryCT2(dDataDe, dDataAte)
 	// Título que veio do SAP (prefixo MV_XAPRPRF) não é enviado de volta
 	cQry += "    AND ISNULL(SE1.E1_PREFIXO, '') <> '" + cPrefSap + "' " + CRLF
 	cQry += "    AND ISNULL(SE2.E2_PREFIXO, '') <> '" + cPrefSap + "' " + CRLF
+	// Filtros da tela (em branco = todos)
+	If !Empty(aFiltro[1])
+		cQry += "    AND CT2.CT2_FILIAL = '" + aFiltro[1] + "' " + CRLF
+	EndIf
+	If !Empty(aFiltro[2])
+		cQry += "    AND T.TIPO = '" + aFiltro[2] + "' " + CRLF
+	EndIf
+	If !Empty(aFiltro[3])
+		cQry += "    AND RTRIM(COALESCE(SE1.E1_PREFIXO, SE2.E2_PREFIXO, '')) = '" + StrTran(aFiltro[3], "'", "''") + "' " + CRLF
+	EndIf
+	If !Empty(aFiltro[4])
+		cQry += "    AND RTRIM(COALESCE(SE1.E1_NUM, SE2.E2_NUM, '')) = '" + StrTran(aFiltro[4], "'", "''") + "' " + CRLF
+	EndIf
 	cQry += ") " + CRLF
 
 	// ---------- Linhas a enviar ----------

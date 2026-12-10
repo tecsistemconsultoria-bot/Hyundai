@@ -41,6 +41,14 @@ User Function GLHSAP04(aParam)
     Local cFilialEmp := "01"     // Filial  (usado se nao vier do Schedule)
     Local lAbriuAmb  := .F.
     Local aPergAnt   := {}
+    Local aPergs     := {}
+    Local aRet       := {}
+    Local cFilSap    := ""   //Filtro: parte da chave do SAP (SAP_KEY_CLRED)
+    Local cFilChave  := ""   //Filtro: parte da chave do título (CT2_KEY)
+    Local cFilTipo   := ""   //Filtro: REC ou PAY
+    Local dFilDe     := CtoD("")   //Filtro: data da compensação (AEDAT) de
+    Local dFilAte    := CtoD("")   //Filtro: data da compensação (AEDAT) até
+    Local cDtSql     := ""
 
     //Conta usada na baixa (preenchidas depois de abrir o ambiente)
     Local cBcoRec  := ""
@@ -66,6 +74,44 @@ User Function GLHSAP04(aParam)
         RpcSetType(3)
         RpcSetEnv(cEmpresa, cFilialEmp)
         lAbriuAmb := .T.
+    EndIf
+
+    //Pelo menu: tela de filtros (em branco = todos). Pelo Schedule (sem tela): processa tudo
+    If !IsBlind()
+        aAdd(aPergs, {1, "Chave SAP contem"       , Space(30), "@!", "", "", "", 120, .F.})
+        aAdd(aPergs, {1, "Chave do titulo contem" , Space(60), ""  , "", "", "", 160, .F.})
+        aAdd(aPergs, {1, "Tipo (REC ou PAY)"      , Space(3) , "@!", "", "", "", 30 , .F.})
+        aAdd(aPergs, {1, "Data compensacao de"    , CtoD("") , ""  , "", "", "", 50 , .F.})
+        aAdd(aPergs, {1, "Data compensacao ate"   , CtoD("") , ""  , "", "", "", 50 , .F.})
+
+        If !ParamBox(aPergs, "Baixa dos títulos compensados no SAP - filtros (em branco = todos)", @aRet)
+            If lAbriuAmb
+                RpcClearEnv()
+            EndIf
+            Return
+        EndIf
+
+        cFilSap   := AllTrim(aRet[1])
+        cFilChave := AllTrim(aRet[2])
+        cFilTipo  := Upper(AllTrim(aRet[3]))
+        dFilDe    := aRet[4]
+        dFilAte   := aRet[5]
+
+        If !Empty(dFilDe) .And. !Empty(dFilAte) .And. dFilAte < dFilDe
+            MsgStop("A 'Data ate' não pode ser menor que a 'Data de'.", "GLHSAP04")
+            If lAbriuAmb
+                RpcClearEnv()
+            EndIf
+            Return
+        EndIf
+
+        If !Empty(cFilTipo) .And. !(cFilTipo $ "REC|PAY")
+            MsgStop("Tipo deve ser REC, PAY ou em branco (todos).", "GLHSAP04")
+            If lAbriuAmb
+                RpcClearEnv()
+            EndIf
+            Return
+        EndIf
     EndIf
 
     aArea   := GetArea()
@@ -120,6 +166,25 @@ User Function GLHSAP04(aParam)
     cQryKey += "      AND ZJ.D_E_L_E_T_ = ' ' AND K.CHAVE <> '' "
     //Linha com chave do título ou com a chave do SAP (documento do SAP)
     cQryKey += "WHERE ( K.CHAVE <> '' OR ISNULL(RC.SAP_KEY_CLRED, '') <> '' ) "
+    //Filtros da tela (em branco = todos)
+    If !Empty(cFilSap)
+        cQryKey += "  AND RC.SAP_KEY_CLRED LIKE '%" + StrTran(cFilSap, "'", "''") + "%' "
+    EndIf
+    If !Empty(cFilChave)
+        cQryKey += "  AND K.CHAVE LIKE '%" + StrTran(cFilChave, "'", "''") + "%' "
+    EndIf
+    //Data da compensação (AEDAT, char): aceita AAAAMMDD e DD.MM.AAAA
+    If !Empty(dFilDe) .Or. !Empty(dFilAte)
+        cDtSql := "(CASE WHEN LTRIM(RTRIM(RC.AEDAT)) LIKE '__.__.____' " + ;
+                  "THEN RIGHT(LTRIM(RTRIM(RC.AEDAT)), 4) + SUBSTRING(LTRIM(RTRIM(RC.AEDAT)), 4, 2) + LEFT(LTRIM(RTRIM(RC.AEDAT)), 2) " + ;
+                  "ELSE REPLACE(LTRIM(RTRIM(RC.AEDAT)), '-', '') END)"
+        If !Empty(dFilDe)
+            cQryKey += "  AND " + cDtSql + " >= '" + DtoS(dFilDe) + "' "
+        EndIf
+        If !Empty(dFilAte)
+            cQryKey += "  AND " + cDtSql + " <= '" + DtoS(dFilAte) + "' "
+        EndIf
+    EndIf
 
     //Sem ChangeQuery: ele passa tudo para maiúsculo (DBO) e o banco não acha a tabela.
     //A query já está em SQL Server, igual aos fontes GLHSAP03, GLHSAP05 e GLHSAP06
@@ -149,6 +214,12 @@ User Function GLHSAP04(aParam)
                     cType := "PAY"
                 EndIf
             EndIf
+        EndIf
+
+        //Filtro de tipo da tela (REC/PAY): o tipo só é conhecido aqui
+        If !Empty(cFilTipo) .And. cType <> cFilTipo
+            (cAliasKey)->(DbSkip())
+            Loop
         EndIf
 
         //Chave que aparece no log: CT2_KEY ou a chave do SAP

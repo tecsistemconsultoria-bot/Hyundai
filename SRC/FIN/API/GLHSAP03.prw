@@ -168,6 +168,10 @@ User Function GLHSAP03(aParam)
 	Local cTabTit    := ""
 	Local nRecTit    := 0
 	Local aEnvio     := {}
+	Local lJob       := .F.
+	Local aPergs     := {}
+	Local aRet       := {}
+	Local aFiltro    := {"", "", "", CtoD(""), CtoD("")}   // BELNR, IFNUM, tipo (REC/PAY), data de, data até (BUDAT) - vazio = todos
 
 	// Quando roda pelo Schedule, empresa e filial chegam no aParam
 	If ValType(aParam) == "A" .And. Len(aParam) >= 2
@@ -182,9 +186,49 @@ User Function GLHSAP03(aParam)
 		lAbriuAmb := .T.
 	EndIf
 
+	// Job = sem tela (Schedule): processa tudo. Pelo menu, abre a tela de filtros
+	lJob := IsBlind()
+
+	If !lJob
+		// Filtros opcionais: em branco = todos
+		aAdd(aPergs, {1, "Documento SAP (BELNR)", Space(10), "@!", "", "", "", 60 , .F.})
+		aAdd(aPergs, {1, "IFNUM"                , Space(30), "@!", "", "", "", 120, .F.})
+		aAdd(aPergs, {1, "Tipo (REC ou PAY)"    , Space(3) , "@!", "", "", "", 30 , .F.})
+		aAdd(aPergs, {1, "Data lanc. SAP de"    , CtoD("") , ""  , "", "", "", 50 , .F.})
+		aAdd(aPergs, {1, "Data lanc. SAP ate"   , CtoD("") , ""  , "", "", "", 50 , .F.})
+
+		If !ParamBox(aPergs, "Criar títulos a partir do SAP - filtros (em branco = todos)", @aRet)
+			If lAbriuAmb
+				RpcClearEnv()
+			EndIf
+			Return
+		EndIf
+
+		aFiltro := {AllTrim(aRet[1]), AllTrim(aRet[2]), Upper(AllTrim(aRet[3])), aRet[4], aRet[5]}
+
+		If !Empty(aFiltro[4]) .And. !Empty(aFiltro[5]) .And. aFiltro[5] < aFiltro[4]
+			MsgStop("A 'Data ate' não pode ser menor que a 'Data de'.", "GLHSAP03")
+			If lAbriuAmb
+				RpcClearEnv()
+			EndIf
+			Return
+		EndIf
+
+		If !Empty(aFiltro[3]) .And. !(aFiltro[3] $ "REC|PAY")
+			MsgStop("Tipo deve ser REC, PAY ou em branco (todos).", "GLHSAP03")
+			If lAbriuAmb
+				RpcClearEnv()
+			EndIf
+			Return
+		EndIf
+	EndIf
+
 	// Impede que duas execucoes do job rodem ao mesmo tempo
 	If !LockByName("GLHSAP03", .F., .F.)
 		ConOut("[GLHSAP03] Ja existe uma execucao em andamento. Saindo.")
+		If !lJob
+			MsgStop("A rotina já está sendo executada. Tente novamente em instantes.", "GLHSAP03")
+		EndIf
 		If lAbriuAmb
 			RpcClearEnv()
 		EndIf
@@ -194,7 +238,7 @@ User Function GLHSAP03(aParam)
 	ConOut("[GLHSAP03] Inicio: " + DtoC(Date()) + " " + Time())
 
 	// 1) Linhas pendentes da tabela de APPROVAL
-	aLinhas := LeAprov()
+	aLinhas := LeAprov(aFiltro)
 	ConOut("[GLHSAP03] Linhas pendentes: " + cValToChar(Len(aLinhas)))
 
 	// 2) Grava um titulo por linha
@@ -242,6 +286,14 @@ User Function GLHSAP03(aParam)
 
 	UnLockByName("GLHSAP03", .F., .F.)
 
+	// Pelo menu: mostra o resumo (o detalhe de cada título fica na ZZL - GLHSAP07)
+	If !lJob
+		MsgInfo("Linhas lidas: " + cValToChar(Len(aLinhas)) + CRLF + ;
+		        "Títulos gravados: " + cValToChar(nOk) + CRLF + ;
+		        "Com erro: " + cValToChar(nErro) + CRLF + CRLF + ;
+		        "Detalhes na tela de logs (GLHSAP07).", "GLHSAP03")
+	EndIf
+
 	If lAbriuAmb
 		RpcClearEnv()
 	EndIf
@@ -256,12 +308,15 @@ Cada linha vira um array, na ordem do SELECT:
  [11] DOCDATE [12] HIST    [13] MOEDA   [14] CODBAR  [15] BELNR
  [16] BUDAT
 */
-Static Function LeAprov()
+Static Function LeAprov(aFiltro)
 
 	Local cTabela := AllTrim(SuperGetMV("MV_XAPRTAB", .F., TAB_APR))
 	Local cQry    := ""
 	Local cAlias  := GetNextAlias()
 	Local aRet    := {}
+
+	// Filtros da tela (BELNR, IFNUM, tipo, data de, data até). No job vem vazio = todos
+	Default aFiltro := {"", "", "", CtoD(""), CtoD("")}
 
 	cQry := "SELECT " + CRLF
 	cQry += "  IFNUM   = LTRIM(RTRIM(IFNUM)), " + CRLF
@@ -294,6 +349,27 @@ Static Function LeAprov()
 	cQry += "          AND ( ([TYPE] = 'REC' AND DC = '1') OR ([TYPE] = 'PAY' AND DC = '2') ) ) " + CRLF
 	cQry += "     OR ( ISNULL(CT2_KEY, '') = '' " + CRLF
 	cQry += "          AND ( (KOART = 'D' AND DC = '1') OR (KOART = 'K' AND DC = '2') ) ) ) " + CRLF
+	// Filtros da tela (em branco = todos)
+	If !Empty(aFiltro[1])
+		cQry += "  AND LTRIM(RTRIM(BELNR)) = '" + StrTran(aFiltro[1], "'", "''") + "' " + CRLF
+	EndIf
+	If !Empty(aFiltro[2])
+		cQry += "  AND LTRIM(RTRIM(IFNUM)) = '" + StrTran(aFiltro[2], "'", "''") + "' " + CRLF
+	EndIf
+	If !Empty(aFiltro[3])
+		// Mesmo cálculo do TIPO do SELECT: TYPE da tabela; se vazio, pelo KOART
+		cQry += "  AND (CASE WHEN LTRIM(RTRIM(ISNULL([TYPE], ''))) IN ('REC', 'PAY') THEN LTRIM(RTRIM([TYPE])) " + CRLF
+		cQry += "            WHEN KOART = 'D' THEN 'REC' " + CRLF
+		cQry += "            WHEN KOART = 'K' THEN 'PAY' " + CRLF
+		cQry += "            ELSE '' END) = '" + aFiltro[3] + "' " + CRLF
+	EndIf
+	// Período pela data de lançamento no SAP (BUDAT, AAAAMMDD)
+	If !Empty(aFiltro[4])
+		cQry += "  AND LTRIM(RTRIM(BUDAT)) >= '" + DtoS(aFiltro[4]) + "' " + CRLF
+	EndIf
+	If !Empty(aFiltro[5])
+		cQry += "  AND LTRIM(RTRIM(BUDAT)) <= '" + DtoS(aFiltro[5]) + "' " + CRLF
+	EndIf
 	cQry += "ORDER BY IFNUM, IFITM "
 
 	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
