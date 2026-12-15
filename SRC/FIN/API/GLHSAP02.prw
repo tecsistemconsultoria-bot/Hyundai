@@ -42,10 +42,19 @@ Info: Envia os lançamentos contábeis (CT2) de títulos a receber (SE1)
 |  MV_XSAPUSR - usuário da API (Basic Auth)                          |
 |  MV_XSAPPSW - senha da API (Basic Auth) - obrigatório, sem padrão  |
 |  MV_XSAPDIA - dias para trás que o job lê da CT2 (padrão 30)      |
+|  MV_XSAPTIP - tipo que o job envia: PAY, REC, FT ou ALL (padrão  |
+|               ALL = todos)                                         |
+|                                                                    |
+| Filtro de tipo (tela e job):                                       |
+|  PAY = Contas a Pagar   (SE2, sem as faturas)                      |
+|  REC = Contas a Receber (SE1, sem as faturas)                      |
+|  FT  = Faturas          (SE1 e SE2 com tipo FT)                    |
+|  ALL = Todos                                                       |
 +--------------------------------------------------------------------+
 */
 
 #Define RET_OK    "S"                 // valor de E_RETURN que a API devolve quando deu certo
+#Define TIPO_FAT  "FT"                // tipo de título da fatura (E1_TIPO / E2_TIPO)
 
 // Tabela de de-para (Code Map) - mesma do antigo GLHSAP03
 #Define MAP_BANCO "PROTHEUS_SAP_EAI"
@@ -74,7 +83,8 @@ User Function GLHSAP02(aParam)
 	Local dDataDe    := CtoD("")
 	Local dDataAte   := CtoD("")
 	Local cResumo    := ""
-	Local aFiltro    := {"", "", "", ""}   // filial, tipo (REC/PAY), prefixo, número - vazio = todos
+	Local aFiltro    := {"", "ALL", "", ""}   // filial, tipo (PAY/REC/FT/ALL), prefixo, número
+	Local aTipos     := {"PAY=Contas a Pagar", "REC=Contas a Receber", "FT=Faturas", "ALL=Todos"}
 
 	// Quando roda pelo Schedule, empresa e filial chegam no aParam
 	If ValType(aParam) == "A" .And. Len(aParam) >= 2
@@ -96,12 +106,17 @@ User Function GLHSAP02(aParam)
 	If lJob
 		dDataAte := Date()
 		dDataDe  := Date() - SuperGetMV("MV_XSAPDIA", .F., 30)
+		aFiltro[2] := Upper(AllTrim(SuperGetMV("MV_XSAPTIP", .F., "ALL")))
+		If AScan({"PAY", "REC", "FT", "ALL"}, {|x| x == aFiltro[2]}) == 0
+			ConOut("[GLHSAP02] MV_XSAPTIP inválido (" + aFiltro[2] + "). Usando ALL (todos).")
+			aFiltro[2] := "ALL"
+		EndIf
 	Else
 		aAdd(aPergs, {1, "Data de" , FirstDate(Date()), "", "", "", "", 50, .T.})
 		aAdd(aPergs, {1, "Data ate", LastDate(Date()) , "", "", "", "", 50, .T.})
 		// Filtros opcionais: em branco = todos
 		aAdd(aPergs, {1, "Filial"            , Space(TamSX3("CT2_FILIAL")[1]), "@!", "", "", "", 30, .F.})
-		aAdd(aPergs, {1, "Tipo (REC ou PAY)" , Space(3)                      , "@!", "", "", "", 30, .F.})
+		aAdd(aPergs, {2, "Tipo"              , 4, aTipos, 80, "", .T.})   // 4 = Todos
 		aAdd(aPergs, {1, "Prefixo do titulo" , Space(TamSX3("E2_PREFIXO")[1]), "@!", "", "", "", 30, .F.})
 		aAdd(aPergs, {1, "Numero do titulo"  , Space(TamSX3("E2_NUM")[1])    , "@!", "", "", "", 60, .F.})
 
@@ -117,12 +132,7 @@ User Function GLHSAP02(aParam)
 			Return
 		EndIf
 
-		aFiltro := {AllTrim(aRet[3]), Upper(AllTrim(aRet[4])), AllTrim(aRet[5]), AllTrim(aRet[6])}
-
-		If !Empty(aFiltro[2]) .And. !(aFiltro[2] $ "REC|PAY")
-			MsgStop("Tipo deve ser REC, PAY ou em branco (todos).", "GLHSAP02")
-			Return
-		EndIf
+		aFiltro := {AllTrim(aRet[3]), TipoCombo(aRet[4], aTipos), AllTrim(aRet[5]), AllTrim(aRet[6])}
 	EndIf
 
 	// Impede que duas execuções rodem ao mesmo tempo
@@ -234,7 +244,40 @@ Static Function Processa02(dDataDe, dDataAte, aFiltro)
 Return cResumo
 
 /*
+TipoCombo - devolve o código (PAY, REC, FT ou ALL) escolhido no combo do ParamBox.
+O ParamBox devolve o número da opção se o usuário não mexeu no combo,
+ou o texto da opção ("PAY=Contas a Pagar") se mexeu. Trata os dois casos.
+*/
+Static Function TipoCombo(xValor, aTipos)
+
+	Local cTexto := ""
+
+	If ValType(xValor) == "N"
+		If xValor >= 1 .And. xValor <= Len(aTipos)
+			cTexto := aTipos[xValor]
+		EndIf
+	ElseIf ValType(xValor) == "C"
+		cTexto := xValor
+	EndIf
+
+	If "=" $ cTexto
+		cTexto := Left(cTexto, At("=", cTexto) - 1)
+	EndIf
+
+	cTexto := Upper(AllTrim(cTexto))
+
+	If AScan({"PAY", "REC", "FT", "ALL"}, {|x| x == cTexto}) == 0
+		cTexto := "ALL"
+	EndIf
+
+Return cTexto
+
+/*
 QryCT2 - lançamentos da CT2 ligados a SE1 / SE2 (inclusão e baixa)
+Filtro de tipo (aFiltro[2]) - mesma divisão das queries do repositório
+(SQL\API_SAP_PAGAR.sql e SQL\API_SAP_RECEBER.sql):
+  PAY = a pagar sem fatura / REC = a receber sem fatura
+  FT  = só faturas (tipo FT, a pagar e a receber) / ALL = todos
 Mesma regra do antigo GLHSAP02, mas só lê (sem INSERT) e pula o documento
 que já está na ZZJ como enviado (status 1).
 Tudo sai como texto: datas AAAAMMDD, valor com ponto decimal.
@@ -246,7 +289,7 @@ Static Function QryCT2(dDataDe, dDataAte, aFiltro)
 	Local cPrefSap := AllTrim(SuperGetMV("MV_XAPRPRF", .F., "SAP"))
 
 	// Filtros da tela (filial, tipo, prefixo, número). No job vem vazio = todos
-	Default aFiltro := {"", "", "", ""}
+	Default aFiltro := {"", "ALL", "", ""}
 
 	// ---------- Rastreamento contábil CT2 -> origem ----------
 	cQry := "WITH RASTRO AS ( " + CRLF
@@ -355,9 +398,17 @@ Static Function QryCT2(dDataDe, dDataAte, aFiltro)
 	If !Empty(aFiltro[1])
 		cQry += "    AND CT2.CT2_FILIAL = '" + aFiltro[1] + "' " + CRLF
 	EndIf
-	If !Empty(aFiltro[2])
-		cQry += "    AND T.TIPO = '" + aFiltro[2] + "' " + CRLF
-	EndIf
+	// Tipo: PAY / REC sem as faturas, FT só as faturas, ALL = todos
+	Do Case
+		Case aFiltro[2] == "PAY"
+			cQry += "    AND T.TIPO = 'PAY' " + CRLF
+			cQry += "    AND SE2.E2_TIPO <> '" + TIPO_FAT + "' " + CRLF
+		Case aFiltro[2] == "REC"
+			cQry += "    AND T.TIPO = 'REC' " + CRLF
+			cQry += "    AND SE1.E1_TIPO <> '" + TIPO_FAT + "' " + CRLF
+		Case aFiltro[2] == "FT"
+			cQry += "    AND ISNULL(SE1.E1_TIPO, SE2.E2_TIPO) = '" + TIPO_FAT + "' " + CRLF
+	EndCase
 	If !Empty(aFiltro[3])
 		cQry += "    AND RTRIM(COALESCE(SE1.E1_PREFIXO, SE2.E2_PREFIXO, '')) = '" + StrTran(aFiltro[3], "'", "''") + "' " + CRLF
 	EndIf
