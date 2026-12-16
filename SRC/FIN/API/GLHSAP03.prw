@@ -214,7 +214,7 @@ User Function GLHSAP03(aParam)
 		// Filtros opcionais: em branco = todos
 		aAdd(aPergs, {1, "Documento SAP (BELNR)", Space(10), "@!", "", "", "", 60 , .F.})
 		aAdd(aPergs, {1, "IFNUM"                , Space(30), "@!", "", "", "", 120, .F.})
-		aAdd(aPergs, {1, "Tipo (REC ou PAY)"    , Space(3) , "@!", "", "", "", 30 , .F.})
+		aAdd(aPergs, {1, "Tipo (REC, PAY ou CTB)", Space(3) , "@!", "", "", "", 30 , .F.})
 		aAdd(aPergs, {1, "Data lanc. SAP de"    , CtoD("") , ""  , "", "", "", 50 , .F.})
 		aAdd(aPergs, {1, "Data lanc. SAP ate"   , CtoD("") , ""  , "", "", "", 50 , .F.})
 
@@ -235,8 +235,10 @@ User Function GLHSAP03(aParam)
 			Return
 		EndIf
 
-		If !Empty(aFiltro[3]) .And. !(aFiltro[3] $ "REC|PAY")
-			MsgStop("Tipo deve ser REC, PAY ou em branco (todos).", "GLHSAP03")
+		// REC = só títulos a receber / PAY = só títulos a pagar /
+		// CTB = só lançamentos contábeis (documentos SA) / em branco = tudo
+		If !Empty(aFiltro[3]) .And. !(aFiltro[3] $ "REC|PAY|CTB")
+			MsgStop("Tipo deve ser REC, PAY, CTB ou em branco (todos).", "GLHSAP03")
 			If lAbriuAmb
 				RpcClearEnv()
 			EndIf
@@ -259,7 +261,10 @@ User Function GLHSAP03(aParam)
 	ConOut("[GLHSAP03] Inicio: " + DtoC(Date()) + " " + Time())
 
 	// 1) Linhas pendentes da tabela de APPROVAL
-	aLinhas := LeAprov(aFiltro)
+	//    Tipo CTB na tela = só contabilidade: não lê os títulos
+	If aFiltro[3] <> "CTB"
+		aLinhas := LeAprov(aFiltro)
+	EndIf
 	ConOut("[GLHSAP03] Linhas pendentes: " + cValToChar(Len(aLinhas)))
 
 	// 2) Grava um titulo por linha
@@ -303,8 +308,8 @@ User Function GLHSAP03(aParam)
 	Next nI
 
 	// 3) Documentos SA sem cliente/fornecedor: lançamento contábil na CT2
-	//    Filtro de tipo (REC/PAY) na tela = só títulos, então pula esta etapa
-	If Empty(aFiltro[3])
+	//    Tipo REC ou PAY na tela = só títulos, então pula esta etapa
+	If Empty(aFiltro[3]) .Or. aFiltro[3] == "CTB"
 		ProcCtb(aFiltro, @nDocCtb, @nOkCtb, @nErroCtb)
 	EndIf
 

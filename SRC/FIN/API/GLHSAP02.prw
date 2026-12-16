@@ -72,9 +72,10 @@ Info: Envia os lançamentos contábeis (CT2) de títulos a receber (SE1)
 // Tabela de de-para (Code Map) - mesma do antigo GLHSAP03
 #Define MAP_BANCO "PROTHEUS_SAP_EAI"
 #Define MAP_TAB   "TOTVS_IF_RC_CODE_MAPP"
-#Define MAP_TIPO  "CODE_TYPE"         // tipo do de-para: CC, GL, CU, SU
-#Define MAP_TOTVS "TOTVS_CODE"        // código no Protheus
-#Define MAP_SAP   "SAP_CODE"          // código no SAP
+#Define MAP_TIPO  "CDTYP"             // tipo do de-para: CC, GL, CU, SU (16/12: nomes reais das colunas)
+#Define MAP_TOTVS "TCODE"             // código no Protheus
+#Define MAP_SAP   "SCODE"             // código no SAP (gravado sem os zeros da frente)
+#Define MAP_TAMZR 10                  // GL e CC no SAP têm 10 posições: completa com zeros à esquerda
 
 // Valores fixos da planilha
 #Define FIX_TASK  "1"                 // 1 = Simulation
@@ -1053,7 +1054,8 @@ Static Function BuscaMapa(oMapa, cTipo, cCodigo)
 	cQry := "SELECT TOP 1 ISNULL(CAST(" + MAP_SAP + " AS VARCHAR(50)), '') AS CODSAP " + ;
 	        "FROM " + MAP_BANCO + ".dbo." + MAP_TAB + " " + ;
 	        "WHERE " + MAP_TIPO  + " = '" + cTipo + "' " + ;
-	        "  AND LTRIM(RTRIM(" + MAP_TOTVS + ")) = '" + StrTran(cCodigo, "'", "''") + "' "
+	        "  AND LTRIM(RTRIM(" + MAP_TOTVS + ")) = '" + StrTran(cCodigo, "'", "''") + "' " + ;
+	        "  AND LTRIM(RTRIM(ISNULL(" + MAP_SAP + ", ''))) <> '' "   // ignora registro sem o código SAP (ex.: cliente 000012 tem um vazio)
 
 	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
 	If !(cAlias)->(Eof())
@@ -1064,11 +1066,34 @@ Static Function BuscaMapa(oMapa, cTipo, cCodigo)
 	If Empty(cRet)
 		ConOut("[GLHSAP02] Sem de-para " + cTipo + " para o código " + cCodigo + " - enviando o código TOTVS.")
 		cRet := cCodigo
+	ElseIf cTipo $ "GL|CC" .And. SoNumero(cRet) .And. Len(cRet) < MAP_TAMZR
+		// A tabela guarda a conta e o centro de custo sem os zeros da frente
+		// (ex.: 10213010), mas o SAP usa 10 posições (ex.: 0010213010)
+		cRet := PadL(cRet, MAP_TAMZR, "0")
 	EndIf
 
 	oMapa[cChave] := cRet
 
 Return cRet
+
+/*
+SoNumero - .T. se o texto tem só dígitos (0 a 9)
+*/
+Static Function SoNumero(cTexto)
+
+	Local nI := 0
+
+	If Empty(cTexto)
+		Return .F.
+	EndIf
+
+	For nI := 1 To Len(cTexto)
+		If !(SubStr(cTexto, nI, 1) $ "0123456789")
+			Return .F.
+		EndIf
+	Next nI
+
+Return .T.
 
 /*
 Col - lê um campo do alias como texto, sem espaços
