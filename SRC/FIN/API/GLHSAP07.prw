@@ -109,7 +109,8 @@ User Function GLH07CBX()
 	cOpcoes += "06=Cliente;"
 	cOpcoes += "07=Fornecedor;"
 	cOpcoes += "08=Grava Doc Approval;"
-	cOpcoes += "09=Grava Doc Send"
+	cOpcoes += "09=Grava Doc Send;"
+	cOpcoes += "10=Lanc. Contabil SAP"
 
 Return cOpcoes
 

@@ -21,6 +21,12 @@ Parâmetros (SX6, tipo Caractere):
       MV_XAPRCTA - conta desse banco
                    (os três de banco são obrigatórios só para RA/PA
                    e precisam existir juntos na SA6)
+      MV_XAPRLOT - lote dos lançamentos contábeis (CT2) dos
+                   documentos SA (opcional; padrão SAP001)
+16/12/2026: documentos SAP do tipo SA (BLART) que não têm linha de
+      cliente nem de fornecedor (nenhuma linha KOART D ou K) viram um
+      lançamento contábil na CT2 (CTBA102), com log na ZZL
+      (evento 10 - Lanc. Contabil SAP).
 ************************************************************************/
 
 /*
@@ -70,6 +76,18 @@ Parâmetros (SX6, tipo Caractere):
 |     - prefixo MV_XAPRPRF (padrão SAP), tipo MV_XAPRTIP (padrão NF) |
 |     - número: 9 últimos dígitos do BELNR; parcela: o IFITM         |
 |     SUPOSIÇÃO (09/12): ainda não confirmado com a Glovis.          |
+|                                                                    |
+| Lançamento contábil (16/12) - documento SA sem cliente/fornecedor:|
+|  - entra o documento inteiro (todas as linhas do IFNUM), porque o |
+|    débito tem que fechar com o crédito                             |
+|  - BLART = SA, sem CT2_KEY e sem nenhuma linha KOART D ou K       |
+|  - DC 1: conta da coluna DEBITO / DC 2: conta da coluna CREDIT    |
+|    (já vêm convertidas para o plano de contas do Protheus)        |
+|  - centro de custo: coluna CCUSTO (se vier preenchida)            |
+|  - data: BUDAT / lote: MV_XAPRLOT / sublote: 001                  |
+|  - documento: 6 últimos dígitos do BELNR                          |
+|  - todas as linhas do IFNUM ficam com STATUS S (gravou) ou E      |
+|  - ativo imobilizado (KOART A) ainda fica de fora                 |
 +--------------------------------------------------------------------+
 */
 
@@ -165,6 +183,9 @@ User Function GLHSAP03(aParam)
 	Local nI         := 0
 	Local nOk        := 0
 	Local nErro      := 0
+	Local nDocCtb    := 0     // documentos SA lidos para a CT2
+	Local nOkCtb     := 0     // lançamentos gravados na CT2
+	Local nErroCtb   := 0     // lançamentos com erro
 	Local cTabTit    := ""
 	Local nRecTit    := 0
 	Local aEnvio     := {}
@@ -281,8 +302,15 @@ User Function GLHSAP03(aParam)
 
 	Next nI
 
+	// 3) Documentos SA sem cliente/fornecedor: lançamento contábil na CT2
+	//    Filtro de tipo (REC/PAY) na tela = só títulos, então pula esta etapa
+	If Empty(aFiltro[3])
+		ProcCtb(aFiltro, @nDocCtb, @nOkCtb, @nErroCtb)
+	EndIf
+
 	ConOut("[GLHSAP03] Fim: " + DtoC(Date()) + " " + Time() + ;
-	       " - Gravados: " + cValToChar(nOk) + " - Com erro: " + cValToChar(nErro))
+	       " - Gravados: " + cValToChar(nOk) + " - Com erro: " + cValToChar(nErro) + ;
+	       " - Lanc. CT2 gravados: " + cValToChar(nOkCtb) + " - Com erro: " + cValToChar(nErroCtb))
 
 	UnLockByName("GLHSAP03", .F., .F.)
 
@@ -291,6 +319,9 @@ User Function GLHSAP03(aParam)
 		MsgInfo("Linhas lidas: " + cValToChar(Len(aLinhas)) + CRLF + ;
 		        "Títulos gravados: " + cValToChar(nOk) + CRLF + ;
 		        "Com erro: " + cValToChar(nErro) + CRLF + CRLF + ;
+		        "Documentos SA (contábil) lidos: " + cValToChar(nDocCtb) + CRLF + ;
+		        "Lançamentos gravados na CT2: " + cValToChar(nOkCtb) + CRLF + ;
+		        "Com erro: " + cValToChar(nErroCtb) + CRLF + CRLF + ;
 		        "Detalhes na tela de logs (GLHSAP07).", "GLHSAP03")
 	EndIf
 
@@ -591,6 +622,322 @@ Static Function MoedaAprov(cMoeda)
 	EndIf
 
 Return nMoeda
+
+/*
+ProcCtb - etapa da CT2: lê os documentos SA sem cliente/fornecedor e
+grava um lançamento contábil por documento (IFNUM).
+Devolve por referência: documentos lidos, gravados e com erro.
+*/
+Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb)
+
+	Local aDocs   := LeDocCtb(aFiltro)
+	Local nI      := 0
+	Local cErro   := ""
+	Local lOk     := .F.
+	Local nRecCt2 := 0
+	Local aEnvio  := {}
+
+	nDocCtb := Len(aDocs)
+	ConOut("[GLHSAP03] Documentos SA para a CT2: " + cValToChar(nDocCtb))
+
+	For nI := 1 To Len(aDocs)
+
+		cErro   := ""
+		nRecCt2 := 0
+		aEnvio  := {}
+
+		lOk := GrvLancCtb(aDocs[nI], @cErro, @nRecCt2, @aEnvio)
+
+		If lOk
+			nOkCtb++
+			MarcaDoc(aDocs[nI][1], "S")
+		Else
+			nErroCtb++
+			MarcaDoc(aDocs[nI][1], "E")
+			ConOut("[GLHSAP03] ERRO CT2 " + aDocs[nI][1] + ": " + cErro)
+		EndIf
+
+		// Log na ZZL: 10 = Lanc. Contabil SAP. Chave = IFNUM (o documento inteiro)
+		U_GLH07LOG("10", IIf(lOk, "1", "2"), ;
+		           IIf(lOk, "Lancamento contabil gravado com sucesso", cErro), ;
+		           "CT2", xFilial("CT2"), aDocs[nI][1], nRecCt2, ;
+		           aEnvio, ;
+		           IIf(lOk, "Lancamento contabil gravado com sucesso", cErro), "GLHSAP03")
+
+	Next nI
+
+Return
+
+/*
+LeDocCtb - lê os documentos SA pendentes que não têm linha de
+cliente nem de fornecedor (nenhuma linha KOART D ou K).
+Devolve um item por documento:
+ { IFNUM, BELNR, BUDAT, { linhas } }
+Cada linha: { IFITM, DC, DEBITO, CREDIT, CCUSTO, VALOR, TEXTO, FILIAL }
+*/
+Static Function LeDocCtb(aFiltro)
+
+	Local cTabela := AllTrim(SuperGetMV("MV_XAPRTAB", .F., TAB_APR))
+	Local cQry    := ""
+	Local cAlias  := GetNextAlias()
+	Local aRet    := {}
+	Local cDocAnt := ""
+
+	cQry := "SELECT " + CRLF
+	cQry += "  IFNUM  = LTRIM(RTRIM(A.IFNUM)), " + CRLF
+	cQry += "  IFITM  = LTRIM(RTRIM(A.IFITM)), " + CRLF
+	cQry += "  BELNR  = ISNULL(LTRIM(RTRIM(A.BELNR)), ''), " + CRLF
+	cQry += "  BUDAT  = ISNULL(LTRIM(RTRIM(A.BUDAT)), ''), " + CRLF
+	cQry += "  DC     = ISNULL(LTRIM(RTRIM(A.DC)), ''), " + CRLF
+	cQry += "  DEBITO = ISNULL(LTRIM(RTRIM(A.DEBITO)), ''), " + CRLF
+	cQry += "  CREDIT = ISNULL(LTRIM(RTRIM(A.CREDIT)), ''), " + CRLF
+	cQry += "  CCUSTO = ISNULL(LTRIM(RTRIM(A.CCUSTO)), ''), " + CRLF
+	cQry += "  VALOR  = ISNULL(A.VALOR, 0), " + CRLF
+	// Histórico: texto do item; se vazio, o do cabeçalho
+	cQry += "  TEXTO  = ISNULL(NULLIF(LTRIM(RTRIM(A.SGTXT)), ''), ISNULL(LTRIM(RTRIM(A.BKTXT)), '')), " + CRLF
+	cQry += "  FILIAL = ISNULL(LTRIM(RTRIM(A.FILIAL)), '') " + CRLF
+	cQry += "FROM " + cTabela + " A " + CRLF
+	cQry += "WHERE ISNULL(A.[STATUS], '') = '' " + CRLF
+	cQry += "  AND A.BLART = 'SA' " + CRLF
+	cQry += "  AND ISNULL(A.CT2_KEY, '') = '' " + CRLF
+	// Documento inteiro sem cliente e sem fornecedor
+	cQry += "  AND NOT EXISTS (SELECT 1 FROM " + cTabela + " B " + CRLF
+	cQry += "                  WHERE B.IFNUM = A.IFNUM " + CRLF
+	cQry += "                    AND B.KOART IN ('D', 'K')) " + CRLF
+	// Só os documentos da filial em que o job está rodando
+	cQry += "  AND (ISNULL(A.FILIAL, '') = '' OR LTRIM(RTRIM(A.FILIAL)) = '" + AllTrim(cFilAnt) + "') " + CRLF
+	// Filtros da tela (em branco = todos)
+	If !Empty(aFiltro[1])
+		cQry += "  AND LTRIM(RTRIM(A.BELNR)) = '" + StrTran(aFiltro[1], "'", "''") + "' " + CRLF
+	EndIf
+	If !Empty(aFiltro[2])
+		cQry += "  AND LTRIM(RTRIM(A.IFNUM)) = '" + StrTran(aFiltro[2], "'", "''") + "' " + CRLF
+	EndIf
+	If !Empty(aFiltro[4])
+		cQry += "  AND LTRIM(RTRIM(A.BUDAT)) >= '" + DtoS(aFiltro[4]) + "' " + CRLF
+	EndIf
+	If !Empty(aFiltro[5])
+		cQry += "  AND LTRIM(RTRIM(A.BUDAT)) <= '" + DtoS(aFiltro[5]) + "' " + CRLF
+	EndIf
+	cQry += "ORDER BY A.IFNUM, A.IFITM "
+
+	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
+
+	While !(cAlias)->(Eof())
+
+		// Documento novo: abre um item com as linhas vazias
+		If (cAlias)->IFNUM <> cDocAnt
+			aAdd(aRet, {(cAlias)->IFNUM, (cAlias)->BELNR, (cAlias)->BUDAT, {}})
+			cDocAnt := (cAlias)->IFNUM
+		EndIf
+
+		aAdd(aTail(aRet)[4], { ;
+			(cAlias)->IFITM , (cAlias)->DC    , (cAlias)->DEBITO, (cAlias)->CREDIT, ;
+			(cAlias)->CCUSTO, (cAlias)->VALOR , (cAlias)->TEXTO , (cAlias)->FILIAL  ;
+		})
+
+		(cAlias)->(DbSkip())
+	EndDo
+
+	(cAlias)->(DbCloseArea())
+
+Return aRet
+
+/*
+GrvLancCtb - grava UM documento SA como lançamento contábil (CTBA102)
+aDoc   : { IFNUM, BELNR, BUDAT, { linhas } } (ver LeDocCtb)
+cErro  : (por referência) mensagem de erro, quando falhar
+nRec   : (por referência) RECNO da primeira linha gravada na CT2
+aEnvio : (por referência) o que foi enviado ao ExecAuto, para o log
+Retorno: .T. gravou / .F. não gravou
+*/
+Static Function GrvLancCtb(aDoc, cErro, nRec, aEnvio)
+
+	Local aArea    := GetArea()
+	Local cLote    := PadR(AllTrim(SuperGetMV("MV_XAPRLOT", .F., "SAP001")), TamSX3("CT2_LOTE")[1])
+	Local cSbLote  := PadR("001", TamSX3("CT2_SBLOTE")[1])
+	Local nTamDoc  := TamSX3("CT2_DOC")[1]
+	Local cDoc     := ""
+	Local dData    := DataAprov(aDoc[3], CtoD(""))
+	Local aLinhas  := aDoc[4]
+	Local aCab     := {}
+	Local aItens   := {}
+	Local aItem    := {}
+	Local nI       := 0
+	Local nTotDeb  := 0
+	Local nTotCrd  := 0
+	Local cConta   := ""
+	Local cCCusto  := ""
+	Local cHist    := ""
+	Local lRet     := .F.
+
+	Private lMsErroAuto    := .F.
+	Private lMsHelpAuto    := .T.
+	Private lAutoErrNoFile := .T.
+
+	// Documento: 6 últimos dígitos do BELNR (se vazio, do IFNUM)
+	cDoc := IIf(Empty(aDoc[2]), aDoc[1], aDoc[2])
+	cDoc := PadL(Right(AllTrim(cDoc), nTamDoc), nTamDoc, "0")
+
+	// 1) Confere os dados antes de chamar a rotina padrão
+	If Empty(dData)
+		cErro := "Documento " + aDoc[1] + " sem data de lançamento (BUDAT)."
+		RestArea(aArea)
+		Return .F.
+	EndIf
+
+	CT1->(DbSetOrder(1))   // CT1_FILIAL + CT1_CONTA
+	CTT->(DbSetOrder(1))   // CTT_FILIAL + CTT_CUSTO
+
+	For nI := 1 To Len(aLinhas)
+
+		// DC 1 = débito (conta da coluna DEBITO) / DC 2 = crédito (coluna CREDIT)
+		If aLinhas[nI][2] == "1"
+			cConta  := aLinhas[nI][3]
+			nTotDeb += aLinhas[nI][6]
+		ElseIf aLinhas[nI][2] == "2"
+			cConta  := aLinhas[nI][4]
+			nTotCrd += aLinhas[nI][6]
+		Else
+			cErro := "Item " + aLinhas[nI][1] + " com DC invalido (" + aLinhas[nI][2] + ")."
+			RestArea(aArea)
+			Return .F.
+		EndIf
+
+		If Empty(cConta)
+			cErro := "Item " + aLinhas[nI][1] + " sem conta contabil do Protheus (coluna " + ;
+			         IIf(aLinhas[nI][2] == "1", "DEBITO", "CREDIT") + " vazia)."
+			RestArea(aArea)
+			Return .F.
+		EndIf
+
+		If !CT1->(DbSeek(xFilial("CT1") + PadR(cConta, TamSX3("CT1_CONTA")[1])))
+			cErro := "Item " + aLinhas[nI][1] + ": conta " + cConta + " nao existe na CT1."
+			RestArea(aArea)
+			Return .F.
+		EndIf
+
+		cCCusto := aLinhas[nI][5]
+		If !Empty(cCCusto) .And. !CTT->(DbSeek(xFilial("CTT") + PadR(cCCusto, TamSX3("CTT_CUSTO")[1])))
+			cErro := "Item " + aLinhas[nI][1] + ": centro de custo " + cCCusto + " nao existe na CTT."
+			RestArea(aArea)
+			Return .F.
+		EndIf
+
+		If aLinhas[nI][6] <= 0
+			cErro := "Item " + aLinhas[nI][1] + " com valor zerado ou negativo."
+			RestArea(aArea)
+			Return .F.
+		EndIf
+
+	Next nI
+
+	// O lançamento só pode ser gravado se o débito fechar com o crédito
+	If Round(nTotDeb, 2) <> Round(nTotCrd, 2)
+		cErro := "Documento " + aDoc[1] + " nao fecha: debito " + AllTrim(Transform(nTotDeb, "@E 999,999,999.99")) + ;
+		         " x credito " + AllTrim(Transform(nTotCrd, "@E 999,999,999.99")) + "."
+		RestArea(aArea)
+		Return .F.
+	EndIf
+
+	// 2) Não grava de novo um lançamento que já existe
+	CT2->(DbSetOrder(1))   // CT2_FILIAL + DTOS(CT2_DATA) + CT2_LOTE + CT2_SBLOTE + CT2_DOC + ...
+	If CT2->(DbSeek(xFilial("CT2") + DtoS(dData) + cLote + cSbLote + cDoc))
+		cErro := "Lancamento " + DtoC(dData) + " lote " + AllTrim(cLote) + " doc " + cDoc + " ja existe na CT2."
+		RestArea(aArea)
+		Return .F.
+	EndIf
+
+	// 3) Monta o cabeçalho e os itens no formato do ExecAuto
+	aCab := { ;
+		{"DDATALANC" , dData  , Nil}, ;
+		{"CLOTE"     , cLote  , Nil}, ;
+		{"CSUBLOTE"  , cSbLote, Nil}, ;
+		{"CDOC"      , cDoc   , Nil}, ;
+		{"CPADRAO"   , ""     , Nil}, ;
+		{"NTOTINF"   , 0      , Nil}, ;
+		{"NTOTINFLOT", 0      , Nil}  ;
+	}
+
+	For nI := 1 To Len(aLinhas)
+
+		// Histórico: "SAP" + documento + texto do SAP, cortado no tamanho do campo
+		cHist := "SAP " + AllTrim(aDoc[2]) + IIf(Empty(aLinhas[nI][7]), "", " " + aLinhas[nI][7])
+		cHist := Left(cHist, TamSX3("CT2_HIST")[1])
+
+		aItem := { ;
+			{"CT2_FILIAL", xFilial("CT2")                        , Nil}, ;
+			{"CT2_LINHA" , StrZero(nI, TamSX3("CT2_LINHA")[1])   , Nil}, ;
+			{"CT2_MOEDLC", "01"                                  , Nil}, ;
+			{"CT2_DC"    , aLinhas[nI][2]                        , Nil}, ;
+			{"CT2_VALOR" , aLinhas[nI][6]                        , Nil}, ;
+			{"CT2_HP"    , ""                                    , Nil}, ;
+			{"CT2_HIST"  , cHist                                 , Nil}, ;
+			{"CT2_TPSALD", "1"                                   , Nil}, ;
+			{"CT2_ORIGEM", "GLHSAP03"                            , Nil}  ;
+		}
+
+		If aLinhas[nI][2] == "1"
+			aAdd(aItem, {"CT2_DEBITO", aLinhas[nI][3], Nil})
+			If !Empty(aLinhas[nI][5])
+				aAdd(aItem, {"CT2_CCD", aLinhas[nI][5], Nil})
+			EndIf
+		Else
+			aAdd(aItem, {"CT2_CREDIT", aLinhas[nI][4], Nil})
+			If !Empty(aLinhas[nI][5])
+				aAdd(aItem, {"CT2_CCC", aLinhas[nI][5], Nil})
+			EndIf
+		EndIf
+
+		aAdd(aItens, aItem)
+
+	Next nI
+
+	// O que foi enviado, para o log: IFNUM, cabeçalho e os itens
+	aAdd(aEnvio, {"IFNUM", aDoc[1]})
+	aEval(aCab, {|x| aAdd(aEnvio, x)})
+	For nI := 1 To Len(aItens)
+		aEval(aItens[nI], {|x| aAdd(aEnvio, x)})
+	Next nI
+
+	// 4) Grava pela rotina padrão (3 = inclusão)
+	MsExecAuto({|x, y, z| CTBA102(x, y, z)}, aCab, aItens, 3)
+
+	If lMsErroAuto
+		cErro := LeErroAuto()
+	Else
+		lRet := .T.
+		// Posiciona na primeira linha gravada para o RECNO do log
+		CT2->(DbSetOrder(1))
+		If CT2->(DbSeek(xFilial("CT2") + DtoS(dData) + cLote + cSbLote + cDoc))
+			nRec := CT2->(Recno())
+		EndIf
+	EndIf
+
+	RestArea(aArea)
+
+Return lRet
+
+/*
+MarcaDoc - grava o STATUS em todas as linhas de um documento (IFNUM)
+S = lançamento gravado / E = erro
+*/
+Static Function MarcaDoc(cIfNum, cStatus)
+
+	Local cTabela := AllTrim(SuperGetMV("MV_XAPRTAB", .F., TAB_APR))
+	Local cSql    := ""
+
+	cSql := "UPDATE " + cTabela + " " + ;
+	        "SET [STATUS] = '" + cStatus + "', " + ;
+	        "    LASTDATE = '" + DtoS(Date()) + "', " + ;
+	        "    LASTTIME = '" + StrTran(Time(), ":", "") + "' " + ;
+	        "WHERE IFNUM = '" + cIfNum + "' "
+
+	If TcSqlExec(cSql) < 0
+		ConOut("[GLHSAP03] ERRO ao gravar STATUS do documento " + cIfNum + ": " + TcSqlError())
+	EndIf
+
+Return
 
 /*
 MarcaAprov - grava o STATUS da linha lida (S = gravou / E = erro)

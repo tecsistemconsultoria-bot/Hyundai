@@ -50,11 +50,24 @@ Info: Envia os lançamentos contábeis (CT2) de títulos a receber (SE1)
 |  REC = Contas a Receber (SE1, sem as faturas)                      |
 |  FT  = Faturas          (SE1 e SE2 com tipo FT)                    |
 |  ALL = Todos                                                       |
+|                                                                    |
+| Faturas (título tipo FT) - um item por CTe:                        |
+|  Hoje só a BAIXA da fatura é contabilizada (LP 520 no receber).   |
+|  A linha do banco vai inteira; a linha do cliente/fornecedor é    |
+|  quebrada em um item por CTe (receber: crédito / pagar: débito),  |
+|  com KNDNR, WWVDR, WWPOD e WWPOA do CTe. O valor da linha é        |
+|  rateado pelo valor de cada CTe (baixa parcial também fecha).     |
+|  Receber: CTes da DT6. Pagar: títulos da fatura -> SF1 -> DT6.    |
+|  Documento com mais de 999 itens não é enviado (IFITM 3 dígitos). |
 +--------------------------------------------------------------------+
 */
 
 #Define RET_OK    "S"                 // valor de E_RETURN que a API devolve quando deu certo
 #Define TIPO_FAT  "FT"                // tipo de título da fatura (E1_TIPO / E2_TIPO)
+#Define DC_QB_REC "2"                 // fatura a receber: quebra a linha de crédito (cliente)
+#Define DC_QB_PAY "1"                 // fatura a pagar: quebra a linha de débito (fornecedor)
+#Define TAM_ITM   3                   // tamanho do IFITM / BUZEI / ITEM
+#Define MAX_ITM   999                 // máximo de itens por documento (3 dígitos)
 
 // Tabela de de-para (Code Map) - mesma do antigo GLHSAP03
 #Define MAP_BANCO "PROTHEUS_SAP_EAI"
@@ -175,6 +188,15 @@ Static Function Processa02(dDataDe, dDataAte, aFiltro)
 	Local lOk     := .F.
 	Local oMapa   := JsonObject():New()   // guarda os de-para já lidos (cache)
 	Local cResumo := ""
+	Local oItem   := Nil
+	Local oNovo   := Nil
+	Local aZZJ    := {}
+	Local aCtes   := {}
+	Local aValores:= {}
+	Local aBase   := {}   // por item do JSON: { dados da ZZJ, valor do item }
+	Local aOrig   := {}   // por linha da CT2 (sem quebra): { dados da ZZJ, valor }
+	Local cIfItm  := ""
+	Local nI      := 0
 
 	ConOut("[GLHSAP02] Início: " + DtoC(Date()) + " " + Time() + ;
 	       " - CT2 de " + DtoC(dDataDe) + " até " + DtoC(dDataAte))
@@ -198,30 +220,74 @@ Static Function Processa02(dDataDe, dDataAte, aFiltro)
 		cIfNum  := Col(cAlias, "IFNUM")
 		aItens  := {}
 		aLinhas := {}
+		aBase   := {}
+		aOrig   := {}
 
 		While !(cAlias)->(Eof()) .And. Col(cAlias, "IFNUM") == cIfNum
 
 			// Item do JSON (regra da planilha)
-			aAdd(aItens, MontaItem(cAlias, oMapa))
+			oItem := MontaItem(cAlias, oMapa)
 
 			// O que vai para a ZZJ
 			// CT2_KEY só com RTrim: a chave começa pela filial, que pode vir em branco
-			aAdd(aLinhas, { ;
-				Col(cAlias, "IFITM")           , ;   // [1] item
-				Col(cAlias, "TYPE")            , ;   // [2] REC / PAY
-				Col(cAlias, "DC")              , ;   // [3] 1 = débito / 2 = crédito
-				RTrim((cAlias)->CT2_KEY)       , ;   // [4] chave do título
-				Col(cAlias, "RECCT2")          , ;   // [5] RECNO da CT2
-				StoD(Col(cAlias, "DATA"))      , ;   // [6] data do lançamento
-				Val(Col(cAlias, "VALOR"))        ;   // [7] valor
-			})
+			aZZJ := { ;
+				Col(cAlias, "TYPE")            , ;   // [1] REC / PAY
+				Col(cAlias, "DC")              , ;   // [2] 1 = débito / 2 = crédito
+				RTrim((cAlias)->CT2_KEY)       , ;   // [3] chave do título
+				Col(cAlias, "RECCT2")          , ;   // [4] RECNO da CT2
+				StoD(Col(cAlias, "DATA"))        ;   // [5] data do lançamento
+			}
+			aAdd(aOrig, {aZZJ, Val(Col(cAlias, "VALOR"))})
+
+			// Fatura: a linha do cliente/fornecedor vira um item por CTe
+			aCtes    := {}
+			aValores := {}
+			If QuebraFat(cAlias)
+				aCtes    := CtesFatura(Col(cAlias, "TYPE"), Val(Col(cAlias, "TITREC")))
+				aValores := Rateio(Val(Col(cAlias, "VALOR")), aCtes)
+			EndIf
+
+			If Len(aValores) > 0
+				For nI := 1 To Len(aCtes)
+					oNovo := JsonObject():New()
+					oNovo:FromJson(oItem:ToJson())   // cópia do item da linha
+					ItemCte(oNovo, aCtes[nI], aValores[nI])
+					aAdd(aItens, oNovo)
+					aAdd(aBase, {aZZJ, aValores[nI]})
+				Next nI
+			Else
+				aAdd(aItens, oItem)
+				aAdd(aBase, {aZZJ, Val(Col(cAlias, "VALOR"))})
+			EndIf
 
 			(cAlias)->(DbSkip())
 		EndDo
 
 		nDocs++
 		cMsg := ""
-		lOk  := EnviaDoc(cIfNum, aItens, @cMsg)
+
+		If Len(aItens) > MAX_ITM
+			// IFITM tem 3 dígitos: não dá para numerar. Grava o erro nas linhas da CT2
+			lOk  := .F.
+			cMsg := "Documento com " + cValToChar(Len(aItens)) + " itens (CTes). Passa do limite de " + ;
+			        cValToChar(MAX_ITM) + " itens do IFITM. Nao enviado."
+			ConOut("[GLHSAP02] " + cIfNum + " - " + cMsg)
+			GravaLog(cIfNum, .F., cMsg, "", "")
+			For nI := 1 To Len(aOrig)
+				aAdd(aLinhas, MontaZZJ(StrZero(nI, TAM_ITM), aOrig[nI]))
+			Next nI
+		Else
+			// Numera os itens de novo (a quebra por CTe muda a quantidade)
+			For nI := 1 To Len(aItens)
+				cIfItm := StrZero(nI, TAM_ITM)
+				aItens[nI]["IFITM"] := cIfItm
+				aItens[nI]["BUZEI"] := cIfItm
+				aItens[nI]["ITEM"]  := cIfItm
+				aAdd(aLinhas, MontaZZJ(cIfItm, aBase[nI]))
+			Next nI
+
+			lOk := EnviaDoc(cIfNum, aItens, @cMsg)
+		EndIf
 
 		GravaZZJ(cIfNum, aLinhas, lOk, cMsg)
 
@@ -374,7 +440,10 @@ Static Function QryCT2(dDataDe, dDataAte, aFiltro)
 	cQry += "    XFLUIGNUM = ISNULL(LTRIM(RTRIM(SE1.E1_ZZFLUIG)), ''), " + CRLF
 	// Sem LTRIM: a chave começa pela filial, que pode ser em branco
 	cQry += "    CT2KEY    = RTRIM(CT2.CT2_KEY), " + CRLF
-	cQry += "    RECCT2    = CT2.R_E_C_N_O_ " + CRLF
+	cQry += "    RECCT2    = CT2.R_E_C_N_O_, " + CRLF
+	// Título ligado à linha (para quebrar a fatura por CTe)
+	cQry += "    TITREC    = CASE T.TIPO WHEN 'REC' THEN SE1.R_E_C_N_O_ ELSE SE2.R_E_C_N_O_ END, " + CRLF
+	cQry += "    TITTIPO   = ISNULL(CASE T.TIPO WHEN 'REC' THEN SE1.E1_TIPO ELSE SE2.E2_TIPO END, '') " + CRLF
 	cQry += "  FROM TITULOS T " + CRLF
 	cQry += "  INNER JOIN " + RetSqlName("CT2") + " CT2 ON CT2.R_E_C_N_O_ = T.CT2REC " + CRLF
 	cQry += "         AND CT2.D_E_L_E_T_ = ' ' " + CRLF
@@ -429,7 +498,9 @@ Static Function QryCT2(dDataDe, dDataAte, aFiltro)
 	cQry += "  B.DEBITO, B.CREDIT, B.CCUSTO, B.HIST, B.MOEDA, B.CODBAR, B.CODCLI, B.ZZLOJC, B.CODFOR, B.ZZLOJF, " + CRLF
 	cQry += "  B.DUEDATE, B.DOCDATE, B.XFLUIGNUM, " + CRLF
 	cQry += "  CT2_KEY   = B.CT2KEY, " + CRLF
-	cQry += "  RECCT2    = CONVERT(VARCHAR(20), B.RECCT2) " + CRLF
+	cQry += "  RECCT2    = CONVERT(VARCHAR(20), B.RECCT2), " + CRLF
+	cQry += "  TITREC    = CONVERT(VARCHAR(20), B.TITREC), " + CRLF
+	cQry += "  B.TITTIPO " + CRLF
 	cQry += "FROM BASE B " + CRLF
 	// Documento já enviado com sucesso (ZZJ status 1) não vai de novo
 	cQry += "WHERE NOT EXISTS ( " + CRLF
@@ -730,6 +801,176 @@ Static Function MontaItem(cAlias, oMapa)
 	oItem["LASTTIME"]  := StrTran(Time(), ":", "")              // hora do envio (HHMMSS)
 
 Return oItem
+
+/*
+MontaZZJ - monta uma linha da ZZJ: { IFITM, TYPE, DC, CT2_KEY, RECCT2, DATA, VALOR }
+aBase: { {TYPE, DC, CT2_KEY, RECCT2, DATA}, valor }
+*/
+Static Function MontaZZJ(cIfItm, aBase)
+Return {cIfItm, aBase[1][1], aBase[1][2], aBase[1][3], aBase[1][4], aBase[1][5], aBase[2]}
+
+/*
+QuebraFat - a linha posicionada é a do cliente/fornecedor de uma fatura (tipo FT)?
+  Receber: quebra a linha de crédito (baixa: D banco / C cliente)
+  Pagar  : quebra a linha de débito  (baixa: D fornecedor / C banco)
+*/
+Static Function QuebraFat(cAlias)
+
+	Local cTipo := Col(cAlias, "TYPE")
+	Local cDC   := Col(cAlias, "DC")
+
+	If Col(cAlias, "TITTIPO") <> TIPO_FAT .Or. Val(Col(cAlias, "TITREC")) == 0
+		Return .F.
+	EndIf
+
+Return (cTipo == "REC" .And. cDC == DC_QB_REC) .Or. (cTipo == "PAY" .And. cDC == DC_QB_PAY)
+
+/*
+CtesFatura - CTes da fatura (mesma regra da SQL\API_SAP_FATURAS.sql)
+cTipo : REC (fatura na SE1) ou PAY (fatura na SE2)
+nRecno: RECNO da fatura
+Retorno: { {valor, KNDNR, WWVDR, WWPOD, WWPOA}, ... } - vazio se não achar
+  Receber: um por CTe da Glovis (DT6), valor DT6_VALFAT
+  Pagar  : um por título da fatura, valor E2_VALOR, com o CTe da Glovis
+           achado pelo XML do CTe da transportadora (SF1 -> CKO -> DT6)
+*/
+Static Function CtesFatura(cTipo, nRecno)
+
+	Local aRet := {}
+	Local cAli := GetNextAlias()
+	Local cQry := ""
+
+	If cTipo == "REC"
+		cQry := "SELECT VALOR = DT6.DT6_VALFAT, " + CRLF
+		cQry += "       KNDNR = DT6.DT6_CLIDEV, " + CRLF
+		cQry += "       WWVDR = '', " + CRLF
+		cQry += "       WWPOD = DT6.DT6_CDRORI, " + CRLF
+		cQry += "       WWPOA = DT6.DT6_CDRDES " + CRLF
+		cQry += "  FROM " + RetSqlName("SE1") + " SE1 " + CRLF
+		cQry += " INNER JOIN " + RetSqlName("DT6") + " DT6 " + CRLF
+		cQry += "         ON DT6.DT6_FILDEB = SE1.E1_FILIAL " + CRLF
+		cQry += "        AND DT6.DT6_PREFIX = SE1.E1_PREFIXO " + CRLF
+		cQry += "        AND DT6.DT6_NUM    = SE1.E1_NUM " + CRLF
+		cQry += "        AND DT6.DT6_TIPO   = SE1.E1_TIPO " + CRLF
+		cQry += "        AND DT6.DT6_CLIDEV = SE1.E1_CLIENTE " + CRLF
+		cQry += "        AND DT6.DT6_LOJDEV = SE1.E1_LOJA " + CRLF
+		cQry += "        AND DT6.D_E_L_E_T_ = ' ' " + CRLF
+		cQry += " WHERE SE1.R_E_C_N_O_ = " + cValToChar(nRecno) + CRLF
+		cQry += " ORDER BY DT6.DT6_DOC, DT6.DT6_SERIE "
+	Else
+		cQry := "SELECT VALOR = TIT.E2_VALOR, " + CRLF
+		cQry += "       KNDNR = ISNULL(DT6.DT6_CLIDEV, ''), " + CRLF
+		cQry += "       WWVDR = TIT.E2_FORNECE, " + CRLF
+		cQry += "       WWPOD = ISNULL(DT6.DT6_CDRORI, ''), " + CRLF
+		cQry += "       WWPOA = ISNULL(DT6.DT6_CDRDES, '') " + CRLF
+		cQry += "  FROM " + RetSqlName("SE2") + " FAT " + CRLF
+		cQry += " INNER JOIN " + RetSqlName("SE2") + " TIT " + CRLF
+		cQry += "         ON TIT.E2_FILIAL  = FAT.E2_FILIAL " + CRLF
+		cQry += "        AND TIT.E2_FATURA  = FAT.E2_NUM " + CRLF
+		cQry += "        AND TIT.E2_FATPREF = FAT.E2_PREFIXO " + CRLF
+		cQry += "        AND TIT.E2_FORNECE = FAT.E2_FORNECE " + CRLF
+		cQry += "        AND TIT.E2_LOJA    = FAT.E2_LOJA " + CRLF
+		cQry += "        AND TIT.D_E_L_E_T_ = ' ' " + CRLF
+		cQry += "  LEFT JOIN " + RetSqlName("SF1") + " SF1 " + CRLF
+		cQry += "         ON SF1.F1_FILIAL  = TIT.E2_FILIAL " + CRLF
+		cQry += "        AND SF1.F1_DOC     = TIT.E2_NUM " + CRLF
+		cQry += "        AND SF1.F1_SERIE   = TIT.E2_PREFIXO " + CRLF
+		cQry += "        AND SF1.F1_FORNECE = TIT.E2_FORNECE " + CRLF
+		cQry += "        AND SF1.F1_LOJA    = TIT.E2_LOJA " + CRLF
+		cQry += "        AND SF1.D_E_L_E_T_ = ' ' " + CRLF
+		// Um XML só por CTe (TOP 1), para não repetir o título
+		cQry += " OUTER APPLY (SELECT TOP 1 CAST(CKO.CKO_XMLRET AS VARCHAR(MAX)) AS XML_TXT " + CRLF
+		cQry += "                FROM " + RetSqlName("CKO") + " CKO " + CRLF
+		cQry += "               WHERE CKO.CKO_CHVDOC = SF1.F1_CHVNFE " + CRLF
+		cQry += "                 AND CKO.CKO_CODEDI = '214' " + CRLF
+		cQry += "                 AND CKO.D_E_L_E_T_ = ' ' " + CRLF
+		cQry += "               ORDER BY CKO.R_E_C_N_O_ DESC) T " + CRLF
+		cQry += " OUTER APPLY (SELECT CHARINDEX('<chCTe>', T.XML_TXT, " + CRLF
+		cQry += "                     NULLIF(CHARINDEX('<docAnt>', T.XML_TXT), 0)) AS POS) P " + CRLF
+		cQry += " OUTER APPLY (SELECT CASE WHEN P.POS > 0 " + CRLF
+		cQry += "                          THEN SUBSTRING(T.XML_TXT, P.POS + 7, 44) " + CRLF
+		cQry += "                     END AS CHV) X " + CRLF
+		cQry += " OUTER APPLY (SELECT TOP 1 D.DT6_CLIDEV, D.DT6_CDRORI, D.DT6_CDRDES " + CRLF
+		cQry += "                FROM " + RetSqlName("DT6") + " D " + CRLF
+		cQry += "               WHERE D.DT6_FILIAL = ' ' " + CRLF
+		cQry += "                 AND D.DT6_DOC    = SUBSTRING(X.CHV, 26, 9) " + CRLF
+		cQry += "                 AND D.DT6_SERIE  = SUBSTRING(X.CHV, 23, 3) " + CRLF
+		cQry += "                 AND D.DT6_CHVCTE = X.CHV " + CRLF
+		cQry += "                 AND D.D_E_L_E_T_ = ' ') DT6 " + CRLF
+		cQry += " WHERE FAT.R_E_C_N_O_ = " + cValToChar(nRecno) + CRLF
+		cQry += " ORDER BY TIT.E2_PREFIXO, TIT.E2_NUM, TIT.E2_PARCELA "
+	EndIf
+
+	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAli, .F., .T.)
+
+	While !(cAli)->(Eof())
+		aAdd(aRet, { ;
+			(cAli)->VALOR         , ;
+			AllTrim((cAli)->KNDNR), ;
+			AllTrim((cAli)->WWVDR), ;
+			AllTrim((cAli)->WWPOD), ;
+			AllTrim((cAli)->WWPOA)  ;
+		})
+		(cAli)->(DbSkip())
+	EndDo
+
+	(cAli)->(DbCloseArea())
+
+Return aRet
+
+/*
+Rateio - divide o valor da linha da CT2 pelos CTes, na proporção do valor de cada um.
+Se a soma dos CTes for igual ao valor da linha, cada item fica com o valor do CTe.
+A diferença de centavos vai no último item, para a soma fechar.
+Retorno: { valor1, valor2, ... } - vazio se não der para ratear (sem CTe ou soma zero)
+*/
+Static Function Rateio(nTotal, aCtes)
+
+	Local aRet  := {}
+	Local nBase := 0
+	Local nSoma := 0
+	Local nVal  := 0
+	Local nI    := 0
+
+	For nI := 1 To Len(aCtes)
+		nBase += aCtes[nI][1]
+	Next nI
+
+	If Len(aCtes) == 0 .Or. nBase <= 0
+		Return {}
+	EndIf
+
+	For nI := 1 To Len(aCtes)
+		If nI == Len(aCtes)
+			nVal := Round(nTotal - nSoma, 2)
+		Else
+			nVal := Round(nTotal * aCtes[nI][1] / nBase, 2)
+		EndIf
+		nSoma += nVal
+		aAdd(aRet, nVal)
+	Next nI
+
+Return aRet
+
+/*
+ItemCte - ajusta a cópia do item com o valor e os dados de UM CTe
+aCte: {valor, KNDNR, WWVDR, WWPOD, WWPOA}
+*/
+Static Function ItemCte(oItem, aCte, nValor)
+
+	Local cValor := AllTrim(Str(nValor, 16, 2))
+
+	oItem["DMBTR"]    := cValor
+	oItem["WRBTR"]    := cValor
+	oItem["VALOR"]    := cValor
+	oItem["VALOR_LC"] := cValor
+
+	oItem["KNDNR"]    := aCte[2]   // DT6_CLIDEV (devedor do frete)
+	oItem["WWVDR"]    := aCte[3]   // pagar: fornecedor do título / receber: vazio
+	oItem["WWPOD"]    := aCte[4]   // DT6_CDRORI (região de origem)
+	oItem["WWPOA"]    := aCte[5]   // DT6_CDRDES (região de destino)
+
+Return
 
 /*
 ChaveLanc - Posting Key (BSCHL) pela tabela da planilha
