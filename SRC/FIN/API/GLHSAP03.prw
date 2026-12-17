@@ -27,6 +27,13 @@ Parâmetros (SX6, tipo Caractere):
       cliente nem de fornecedor (nenhuma linha KOART D ou K) viram um
       lançamento contábil na CT2 (CTBA102), com log na ZZL
       (evento 10 - Lanc. Contabil SAP).
+17/12/2026: documentos SAP do tipo ZP (pagamento) também viram
+      lançamento contábil na CT2, mesmo tendo linha de fornecedor
+      (KOART K). Todas as linhas do IFNUM entram em sequência no mesmo
+      lançamento. O IFNUM é gravado no CT2_ZZIFNU e o item (IFITM)
+      no CT2_ZZIFTM.
+      Os títulos (SE1/SE2) gravam o IFNUM no E1_ZZIFNU / E2_ZZIFNU,
+      para conferir depois na DOC MAP se o título foi contabilizado.
 ************************************************************************/
 
 /*
@@ -58,6 +65,7 @@ Parâmetros (SX6, tipo Caractere):
 |                                                                    |
 | Controle do que ja foi lido (coluna STATUS da tabela):            |
 |  vazio = pendente | 'S' = titulo gravado | 'E' = erro              |
+|  'D' = duplicado (o SAP reenviou um documento já importado)        |
 |  Para reprocessar uma linha com erro, volte o STATUS para vazio.  |
 |                                                                    |
 | Chave do titulo:                                                   |
@@ -81,13 +89,24 @@ Parâmetros (SX6, tipo Caractere):
 |  - entra o documento inteiro (todas as linhas do IFNUM), porque o |
 |    débito tem que fechar com o crédito                             |
 |  - BLART = SA, sem CT2_KEY e sem nenhuma linha KOART D ou K       |
+|  - BLART = ZP (pagamento, 17/12), sem CT2_KEY: entra mesmo com    |
+|    linha KOART K (débito no fornecedor x crédito no banco)        |
+|  - CT2_ZZIFNU = IFNUM do documento SAP                             |
+|  - CT2_ZZIFTM = IFITM (item do documento SAP) de cada linha         |
 |  - DC 1: conta da coluna DEBITO / DC 2: conta da coluna CREDIT    |
 |    (já vêm convertidas para o plano de contas do Protheus)        |
 |  - centro de custo: coluna CCUSTO (se vier preenchida)            |
 |  - data: BUDAT / lote: MV_XAPRLOT / sublote: 001                  |
-|  - documento: 6 últimos dígitos do BELNR                          |
+|  - documento: a CTBA102 dá o próximo número livre do lote       |
 |  - todas as linhas do IFNUM ficam com STATUS S (gravou) ou E      |
 |  - ativo imobilizado (KOART A) ainda fica de fora                 |
+|                                                                    |
+| Reenvio do SAP (17/12): o SAP pode mandar o mesmo documento de    |
+| novo com outro IFNUM (ex.: SAPBR1020260018... e depois             |
+| SAPBR1020261218...). Antes de importar, o job procura o mesmo     |
+| BELNR + GJAHR com STATUS S em outro IFNUM. Se achar, não importa  |
+| de novo: marca STATUS D (duplicado) e grava o log com o IFNUM que |
+| já foi importado.                                                  |
 +--------------------------------------------------------------------+
 */
 
@@ -183,9 +202,13 @@ User Function GLHSAP03(aParam)
 	Local nI         := 0
 	Local nOk        := 0
 	Local nErro      := 0
-	Local nDocCtb    := 0     // documentos SA lidos para a CT2
+	Local nDocCtb    := 0     // documentos SA e ZP lidos para a CT2
 	Local nOkCtb     := 0     // lançamentos gravados na CT2
 	Local nErroCtb   := 0     // lançamentos com erro
+	Local nZpCtb     := 0     // documentos ZP (pagamento) lidos para a CT2
+	Local nZpOk      := 0     // documentos ZP gravados na CT2
+	Local nDup       := 0     // linhas ignoradas: documento já importado por outro IFNUM
+	Local cIfnAnt    := ""    // IFNUM que já importou o documento
 	Local cTabTit    := ""
 	Local nRecTit    := 0
 	Local aEnvio     := {}
@@ -272,6 +295,20 @@ User Function GLHSAP03(aParam)
 
 		cErro := ""
 
+		// Reenvio do SAP: o mesmo documento/item já virou título por outro IFNUM
+		cIfnAnt := JaImport(aLinhas[nI][1], aLinhas[nI][15], aLinhas[nI][17], aLinhas[nI][2])
+		If !Empty(cIfnAnt)
+			nDup++
+			MarcaAprov(aLinhas[nI][1], aLinhas[nI][2], "D")
+			U_GLH07LOG(IIf(aLinhas[nI][3] == "REC", "02", "03"), "1", ;
+			           "Ignorado: documento ja importado pelo IFNUM " + cIfnAnt + " (reenvio do SAP)", ;
+			           IIf(aLinhas[nI][3] == "REC", "SE1", "SE2"), "", ;
+			           aLinhas[nI][1] + "/" + aLinhas[nI][2], 0, ;
+			           {{"IFNUM", aLinhas[nI][1]}, {"IFITM", aLinhas[nI][2]}, {"BELNR", aLinhas[nI][15]}}, ;
+			           "Ja importado pelo IFNUM " + cIfnAnt, "GLHSAP03")
+			Loop
+		EndIf
+
 		If aLinhas[nI][3] == "REC"
 			aDados := MapeiaSE1(aLinhas[nI], @cErro)
 			lOk    := Empty(cErro) .And. GrvTitRec(aDados, @cErro)
@@ -307,15 +344,18 @@ User Function GLHSAP03(aParam)
 
 	Next nI
 
-	// 3) Documentos SA sem cliente/fornecedor: lançamento contábil na CT2
+	// 3) Documentos SA sem cliente/fornecedor e documentos ZP (pagamento):
+	//    lançamento contábil na CT2
 	//    Tipo REC ou PAY na tela = só títulos, então pula esta etapa
 	If Empty(aFiltro[3]) .Or. aFiltro[3] == "CTB"
-		ProcCtb(aFiltro, @nDocCtb, @nOkCtb, @nErroCtb)
+		ProcCtb(aFiltro, @nDocCtb, @nOkCtb, @nErroCtb, @nDup, @nZpCtb, @nZpOk)
 	EndIf
 
 	ConOut("[GLHSAP03] Fim: " + DtoC(Date()) + " " + Time() + ;
 	       " - Gravados: " + cValToChar(nOk) + " - Com erro: " + cValToChar(nErro) + ;
-	       " - Lanc. CT2 gravados: " + cValToChar(nOkCtb) + " - Com erro: " + cValToChar(nErroCtb))
+	       " - Lanc. CT2 gravados: " + cValToChar(nOkCtb) + " - Com erro: " + cValToChar(nErroCtb) + ;
+	       " - ZP lidos: " + cValToChar(nZpCtb) + " - ZP gravados: " + cValToChar(nZpOk) + ;
+	       " - Ignorados (reenvio): " + cValToChar(nDup))
 
 	UnLockByName("GLHSAP03", .F., .F.)
 
@@ -324,9 +364,11 @@ User Function GLHSAP03(aParam)
 		MsgInfo("Linhas lidas: " + cValToChar(Len(aLinhas)) + CRLF + ;
 		        "Títulos gravados: " + cValToChar(nOk) + CRLF + ;
 		        "Com erro: " + cValToChar(nErro) + CRLF + CRLF + ;
-		        "Documentos SA (contábil) lidos: " + cValToChar(nDocCtb) + CRLF + ;
+		        "Documentos SA/ZP (contábil) lidos: " + cValToChar(nDocCtb) + CRLF + ;
 		        "Lançamentos gravados na CT2: " + cValToChar(nOkCtb) + CRLF + ;
+		        "   - sendo ZP (pagamento): " + cValToChar(nZpCtb) + " lidos / " + cValToChar(nZpOk) + " gravados" + CRLF + ;
 		        "Com erro: " + cValToChar(nErroCtb) + CRLF + CRLF + ;
+		        "Ignorados (já importados, reenvio do SAP): " + cValToChar(nDup) + CRLF + CRLF + ;
 		        "Detalhes na tela de logs (GLHSAP07).", "GLHSAP03")
 	EndIf
 
@@ -342,7 +384,7 @@ Cada linha vira um array, na ordem do SELECT:
  [1] IFNUM    [2] IFITM    [3] TYPE     [4] CT2_KEY  [5] CODCLI
  [6] ZZLOJC   [7] CODFOR   [8] ZZLOJF   [9] VALOR    [10] DUEDATE
  [11] DOCDATE [12] HIST    [13] MOEDA   [14] CODBAR  [15] BELNR
- [16] BUDAT
+ [16] BUDAT   [17] GJAHR
 */
 Static Function LeAprov(aFiltro)
 
@@ -375,7 +417,8 @@ Static Function LeAprov(aFiltro)
 	cQry += "  MOEDA   = ISNULL(LTRIM(RTRIM(MOEDA)), ''), " + CRLF
 	cQry += "  CODBAR  = ISNULL(LTRIM(RTRIM(CODBAR)), ''), " + CRLF
 	cQry += "  BELNR   = ISNULL(LTRIM(RTRIM(BELNR)), ''), " + CRLF
-	cQry += "  BUDAT   = ISNULL(LTRIM(RTRIM(BUDAT)), '') " + CRLF
+	cQry += "  BUDAT   = ISNULL(LTRIM(RTRIM(BUDAT)), ''), " + CRLF
+	cQry += "  GJAHR   = ISNULL(LTRIM(RTRIM(GJAHR)), '') " + CRLF
 	cQry += "FROM " + cTabela + " " + CRLF
 	cQry += "WHERE ISNULL([STATUS], '') = '' " + CRLF
 	// Um título por linha do cliente/fornecedor que é fatura:
@@ -415,7 +458,8 @@ Static Function LeAprov(aFiltro)
 			(cAlias)->IFNUM  , (cAlias)->IFITM  , (cAlias)->TIPO   , (cAlias)->CT2KEY , ;
 			(cAlias)->CODCLI , (cAlias)->ZZLOJC , (cAlias)->CODFOR , (cAlias)->ZZLOJF , ;
 			(cAlias)->VALOR  , (cAlias)->DUEDATE, (cAlias)->DOCDATE, (cAlias)->HIST   , ;
-			(cAlias)->MOEDA  , (cAlias)->CODBAR , (cAlias)->BELNR  , (cAlias)->BUDAT   ;
+			(cAlias)->MOEDA  , (cAlias)->CODBAR , (cAlias)->BELNR  , (cAlias)->BUDAT  , ;
+			(cAlias)->GJAHR   ;
 		})
 		(cAlias)->(DbSkip())
 	EndDo
@@ -456,6 +500,7 @@ Static Function MapeiaSE1(aLin, cErro)
 		Return {}
 	EndIf
 
+	// E1_ZZIFNU = IFNUM do SAP: usado depois para conferir na DOC MAP se o título foi contabilizado
 	aDados := { ;
 		{"E1_PREFIXO", aChave[4]                                   }, ;
 		{"E1_NUM"    , aChave[5]                                   }, ;
@@ -468,7 +513,8 @@ Static Function MapeiaSE1(aLin, cErro)
 		{"E1_VENCTO" , DataAprov(aLin[10], dDataBase)              }, ;
 		{"E1_VALOR"  , aLin[9]                                     }, ;
 		{"E1_MOEDA"  , MoedaAprov(aLin[13])                        }, ;
-		{"E1_HIST"   , Left(aLin[12], TamSX3("E1_HIST")[1])        }  ;
+		{"E1_HIST"   , Left(aLin[12], TamSX3("E1_HIST")[1])        }, ;
+		{"E1_ZZIFNU" , aLin[1]                                     }  ;
 	}
 
 Return aDados
@@ -509,6 +555,7 @@ Static Function MapeiaSE2(aLin, cErro)
 		Return {}
 	EndIf
 
+	// E2_ZZIFNU = IFNUM do SAP: usado depois para conferir na DOC MAP se o título foi contabilizado
 	aDados := { ;
 		{"E2_PREFIXO", aChave[2]                                   }, ;
 		{"E2_NUM"    , aChave[3]                                   }, ;
@@ -521,7 +568,8 @@ Static Function MapeiaSE2(aLin, cErro)
 		{"E2_VENCTO" , DataAprov(aLin[10], dDataBase)              }, ;
 		{"E2_VALOR"  , aLin[9]                                     }, ;
 		{"E2_MOEDA"  , MoedaAprov(aLin[13])                        }, ;
-		{"E2_HIST"   , Left(aLin[12], TamSX3("E2_HIST")[1])        }  ;
+		{"E2_HIST"   , Left(aLin[12], TamSX3("E2_HIST")[1])        }, ;
+		{"E2_ZZIFNU" , aLin[1]                                     }  ;
 	}
 
 	// Codigo de barras, se veio
@@ -630,10 +678,12 @@ Return nMoeda
 
 /*
 ProcCtb - etapa da CT2: lê os documentos SA sem cliente/fornecedor e
-grava um lançamento contábil por documento (IFNUM).
-Devolve por referência: documentos lidos, gravados e com erro.
+os documentos ZP (pagamento) e grava um lançamento contábil por
+documento (IFNUM).
+Devolve por referência: documentos lidos, gravados e com erro,
+e quantos ZP foram lidos (nZpCtb) e gravados (nZpOk).
 */
-Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb)
+Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb, nDup, nZpCtb, nZpOk)
 
 	Local aDocs   := LeDocCtb(aFiltro)
 	Local nI      := 0
@@ -641,20 +691,44 @@ Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb)
 	Local lOk     := .F.
 	Local nRecCt2 := 0
 	Local aEnvio  := {}
+	Local cDocGrv := ""   // documento que a CTBA102 deu ao lançamento
+	Local cIfnAnt := ""
 
 	nDocCtb := Len(aDocs)
-	ConOut("[GLHSAP03] Documentos SA para a CT2: " + cValToChar(nDocCtb))
+	ConOut("[GLHSAP03] Documentos SA/ZP para a CT2: " + cValToChar(nDocCtb))
 
 	For nI := 1 To Len(aDocs)
 
 		cErro   := ""
 		nRecCt2 := 0
 		aEnvio  := {}
+		cDocGrv := ""
 
-		lOk := GrvLancCtb(aDocs[nI], @cErro, @nRecCt2, @aEnvio)
+		// Conta os documentos de pagamento (BLART ZP)
+		If aDocs[nI][6] == "ZP"
+			nZpCtb++
+		EndIf
+
+		// Reenvio do SAP: o mesmo documento já foi lançado por outro IFNUM
+		cIfnAnt := JaImport(aDocs[nI][1], aDocs[nI][2], aDocs[nI][5], "")
+		If !Empty(cIfnAnt)
+			nDup++
+			MarcaDoc(aDocs[nI][1], "D")
+			U_GLH07LOG("10", "1", ;
+			           "Ignorado: documento ja lancado pelo IFNUM " + cIfnAnt + " (reenvio do SAP)", ;
+			           "CT2", xFilial("CT2"), aDocs[nI][1], 0, ;
+			           {{"IFNUM", aDocs[nI][1]}, {"BELNR", aDocs[nI][2]}}, ;
+			           "Ja lancado pelo IFNUM " + cIfnAnt, "GLHSAP03")
+			Loop
+		EndIf
+
+		lOk := GrvLancCtb(aDocs[nI], @cErro, @nRecCt2, @aEnvio, @cDocGrv)
 
 		If lOk
 			nOkCtb++
+			If aDocs[nI][6] == "ZP"
+				nZpOk++
+			EndIf
 			MarcaDoc(aDocs[nI][1], "S")
 		Else
 			nErroCtb++
@@ -664,20 +738,21 @@ Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb)
 
 		// Log na ZZL: 10 = Lanc. Contabil SAP. Chave = IFNUM (o documento inteiro)
 		U_GLH07LOG("10", IIf(lOk, "1", "2"), ;
-		           IIf(lOk, "Lancamento contabil gravado com sucesso", cErro), ;
+		           IIf(lOk, "Lancamento contabil gravado com sucesso - doc " + cDocGrv, cErro), ;
 		           "CT2", xFilial("CT2"), aDocs[nI][1], nRecCt2, ;
 		           aEnvio, ;
-		           IIf(lOk, "Lancamento contabil gravado com sucesso", cErro), "GLHSAP03")
+		           IIf(lOk, "Lancamento contabil gravado com sucesso - doc " + cDocGrv, cErro), "GLHSAP03")
 
 	Next nI
 
 Return
 
 /*
-LeDocCtb - lê os documentos SA pendentes que não têm linha de
-cliente nem de fornecedor (nenhuma linha KOART D ou K).
+LeDocCtb - lê os documentos pendentes que viram lançamento contábil:
+ - SA que não têm linha de cliente nem de fornecedor (nenhuma KOART D ou K)
+ - ZP (pagamento), mesmo com linha de fornecedor (KOART K)
 Devolve um item por documento:
- { IFNUM, BELNR, BUDAT, { linhas } }
+ { IFNUM, BELNR, BUDAT, { linhas }, GJAHR, BLART }
 Cada linha: { IFITM, DC, DEBITO, CREDIT, CCUSTO, VALOR, TEXTO, FILIAL }
 */
 Static Function LeDocCtb(aFiltro)
@@ -693,6 +768,8 @@ Static Function LeDocCtb(aFiltro)
 	cQry += "  IFITM  = LTRIM(RTRIM(A.IFITM)), " + CRLF
 	cQry += "  BELNR  = ISNULL(LTRIM(RTRIM(A.BELNR)), ''), " + CRLF
 	cQry += "  BUDAT  = ISNULL(LTRIM(RTRIM(A.BUDAT)), ''), " + CRLF
+	cQry += "  GJAHR  = ISNULL(LTRIM(RTRIM(A.GJAHR)), ''), " + CRLF
+	cQry += "  BLART  = ISNULL(LTRIM(RTRIM(A.BLART)), ''), " + CRLF
 	cQry += "  DC     = ISNULL(LTRIM(RTRIM(A.DC)), ''), " + CRLF
 	cQry += "  DEBITO = ISNULL(LTRIM(RTRIM(A.DEBITO)), ''), " + CRLF
 	cQry += "  CREDIT = ISNULL(LTRIM(RTRIM(A.CREDIT)), ''), " + CRLF
@@ -703,12 +780,14 @@ Static Function LeDocCtb(aFiltro)
 	cQry += "  FILIAL = ISNULL(LTRIM(RTRIM(A.FILIAL)), '') " + CRLF
 	cQry += "FROM " + cTabela + " A " + CRLF
 	cQry += "WHERE ISNULL(A.[STATUS], '') = '' " + CRLF
-	cQry += "  AND A.BLART = 'SA' " + CRLF
 	cQry += "  AND ISNULL(A.CT2_KEY, '') = '' " + CRLF
-	// Documento inteiro sem cliente e sem fornecedor
-	cQry += "  AND NOT EXISTS (SELECT 1 FROM " + cTabela + " B " + CRLF
-	cQry += "                  WHERE B.IFNUM = A.IFNUM " + CRLF
-	cQry += "                    AND B.KOART IN ('D', 'K')) " + CRLF
+	// SA: documento inteiro sem cliente e sem fornecedor
+	// ZP: pagamento - entra o documento inteiro, mesmo com linha de fornecedor (K)
+	cQry += "  AND ( ( A.BLART = 'SA' " + CRLF
+	cQry += "          AND NOT EXISTS (SELECT 1 FROM " + cTabela + " B " + CRLF
+	cQry += "                          WHERE B.IFNUM = A.IFNUM " + CRLF
+	cQry += "                            AND B.KOART IN ('D', 'K')) ) " + CRLF
+	cQry += "     OR A.BLART = 'ZP' ) " + CRLF
 	// Só os documentos da filial em que o job está rodando
 	cQry += "  AND (ISNULL(A.FILIAL, '') = '' OR LTRIM(RTRIM(A.FILIAL)) = '" + AllTrim(cFilAnt) + "') " + CRLF
 	// Filtros da tela (em branco = todos)
@@ -732,7 +811,7 @@ Static Function LeDocCtb(aFiltro)
 
 		// Documento novo: abre um item com as linhas vazias
 		If (cAlias)->IFNUM <> cDocAnt
-			aAdd(aRet, {(cAlias)->IFNUM, (cAlias)->BELNR, (cAlias)->BUDAT, {}})
+			aAdd(aRet, {(cAlias)->IFNUM, (cAlias)->BELNR, (cAlias)->BUDAT, {}, (cAlias)->GJAHR, (cAlias)->BLART})
 			cDocAnt := (cAlias)->IFNUM
 		EndIf
 
@@ -749,14 +828,15 @@ Static Function LeDocCtb(aFiltro)
 Return aRet
 
 /*
-GrvLancCtb - grava UM documento SA como lançamento contábil (CTBA102)
-aDoc   : { IFNUM, BELNR, BUDAT, { linhas } } (ver LeDocCtb)
+GrvLancCtb - grava UM documento SA ou ZP como lançamento contábil (CTBA102)
+aDoc   : { IFNUM, BELNR, BUDAT, { linhas }, GJAHR, BLART } (ver LeDocCtb)
 cErro  : (por referência) mensagem de erro, quando falhar
 nRec   : (por referência) RECNO da primeira linha gravada na CT2
 aEnvio : (por referência) o que foi enviado ao ExecAuto, para o log
+cDocGrv: (por referência) número do documento que a CTBA102 gravou
 Retorno: .T. gravou / .F. não gravou
 */
-Static Function GrvLancCtb(aDoc, cErro, nRec, aEnvio)
+Static Function GrvLancCtb(aDoc, cErro, nRec, aEnvio, cDocGrv)
 
 	Local aArea    := GetArea()
 	Local cLote    := PadR(AllTrim(SuperGetMV("MV_XAPRLOT", .F., "SAP001")), TamSX3("CT2_LOTE")[1])
@@ -845,13 +925,9 @@ Static Function GrvLancCtb(aDoc, cErro, nRec, aEnvio)
 		Return .F.
 	EndIf
 
-	// 2) Não grava de novo um lançamento que já existe
-	CT2->(DbSetOrder(1))   // CT2_FILIAL + DTOS(CT2_DATA) + CT2_LOTE + CT2_SBLOTE + CT2_DOC + ...
-	If CT2->(DbSeek(xFilial("CT2") + DtoS(dData) + cLote + cSbLote + cDoc))
-		cErro := "Lancamento " + DtoC(dData) + " lote " + AllTrim(cLote) + " doc " + cDoc + " ja existe na CT2."
-		RestArea(aArea)
-		Return .F.
-	EndIf
+	// 2) Lançamento repetido: a CTBA102 dá o próximo número livre do lote
+	//    (não usa o cDoc), então a trava de duplicidade é pelo BELNR
+	//    na tabela de APPROVAL (JaImport, chamado no ProcCtb)
 
 	// 3) Monta o cabeçalho e os itens no formato do ExecAuto
 	aCab := { ;
@@ -870,6 +946,8 @@ Static Function GrvLancCtb(aDoc, cErro, nRec, aEnvio)
 		cHist := "SAP " + AllTrim(aDoc[2]) + IIf(Empty(aLinhas[nI][7]), "", " " + aLinhas[nI][7])
 		cHist := Left(cHist, TamSX3("CT2_HIST")[1])
 
+		// CT2_ZZIFNU = IFNUM do documento SAP (todas as linhas do lançamento)
+		// CT2_ZZIFTM = IFITM, o item do documento SAP que virou esta linha
 		aItem := { ;
 			{"CT2_FILIAL", xFilial("CT2")                        , Nil}, ;
 			{"CT2_LINHA" , StrZero(nI, TamSX3("CT2_LINHA")[1])   , Nil}, ;
@@ -879,7 +957,10 @@ Static Function GrvLancCtb(aDoc, cErro, nRec, aEnvio)
 			{"CT2_HP"    , ""                                    , Nil}, ;
 			{"CT2_HIST"  , cHist                                 , Nil}, ;
 			{"CT2_TPSALD", "1"                                   , Nil}, ;
-			{"CT2_ORIGEM", "GLHSAP03"                            , Nil}  ;
+			{"CT2_ORIGEM", "GLHSAP03"                            , Nil}, ;
+			{"CT2_ZZSAP ", "1"                                   , Nil}, ;
+			{"CT2_ZZIFNU", aDoc[1]                               , Nil}, ;
+			{"CT2_ZZIFTM", aLinhas[nI][1]                        , Nil}  ;
 		}
 
 		If aLinhas[nI][2] == "1"
@@ -912,11 +993,8 @@ Static Function GrvLancCtb(aDoc, cErro, nRec, aEnvio)
 		cErro := LeErroAuto()
 	Else
 		lRet := .T.
-		// Posiciona na primeira linha gravada para o RECNO do log
-		CT2->(DbSetOrder(1))
-		If CT2->(DbSeek(xFilial("CT2") + DtoS(dData) + cLote + cSbLote + cDoc))
-			nRec := CT2->(Recno())
-		EndIf
+		// Acha o lançamento gravado (o número do documento é a CTBA102 que escolhe)
+		nRec := LocCt2(dData, cLote, cSbLote, aDoc[2], @cDocGrv)
 	EndIf
 
 	RestArea(aArea)
@@ -924,8 +1002,77 @@ Static Function GrvLancCtb(aDoc, cErro, nRec, aEnvio)
 Return lRet
 
 /*
+JaImport - o SAP reenviou um documento que já foi importado?
+Procura o mesmo BELNR + GJAHR com STATUS S em OUTRO IFNUM.
+cIfItm: para títulos, o mesmo item (IFITM); vazio = qualquer item (CT2)
+Retorno: o IFNUM que já importou, ou vazio
+*/
+Static Function JaImport(cIfNum, cBelnr, cGjahr, cIfItm)
+
+	Local cTabela := AllTrim(SuperGetMV("MV_XAPRTAB", .F., TAB_APR))
+	Local cQry    := ""
+	Local cAlias  := ""
+	Local cRet    := ""
+
+	If Empty(cBelnr)
+		Return ""
+	EndIf
+
+	cAlias := GetNextAlias()
+
+	cQry := "SELECT TOP 1 IFNUM = LTRIM(RTRIM(IFNUM)) " + CRLF
+	cQry += "FROM " + cTabela + " " + CRLF
+	cQry += "WHERE LTRIM(RTRIM(BELNR)) = '" + StrTran(cBelnr, "'", "''") + "' " + CRLF
+	cQry += "  AND ISNULL(LTRIM(RTRIM(GJAHR)), '') = '" + StrTran(cGjahr, "'", "''") + "' " + CRLF
+	cQry += "  AND LTRIM(RTRIM(IFNUM)) <> '" + StrTran(cIfNum, "'", "''") + "' " + CRLF
+	cQry += "  AND [STATUS] = 'S' " + CRLF
+	If !Empty(cIfItm)
+		cQry += "  AND LTRIM(RTRIM(IFITM)) = '" + StrTran(cIfItm, "'", "''") + "' " + CRLF
+	EndIf
+	cQry += "ORDER BY LASTDATE, LASTTIME "
+
+	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
+	If !(cAlias)->(Eof())
+		cRet := AllTrim((cAlias)->IFNUM)
+	EndIf
+	(cAlias)->(DbCloseArea())
+
+Return cRet
+
+/*
+LocCt2 - acha o lançamento que acabou de ser gravado pela CTBA102,
+pela data, lote, sublote e histórico ("SAP " + BELNR).
+Devolve o RECNO da primeira linha e, por referência, o documento.
+*/
+Static Function LocCt2(dData, cLote, cSbLote, cBelnr, cDocGrv)
+
+	Local cQry   := ""
+	Local cAlias := GetNextAlias()
+	Local nRec   := 0
+
+	cQry := "SELECT TOP 1 CT2_DOC, R_E_C_N_O_ AS RECCT2 " + CRLF
+	cQry += "FROM " + RetSqlName("CT2") + " " + CRLF
+	cQry += "WHERE CT2_FILIAL = '" + xFilial("CT2") + "' " + CRLF
+	cQry += "  AND CT2_DATA   = '" + DtoS(dData) + "' " + CRLF
+	cQry += "  AND CT2_LOTE   = '" + cLote + "' " + CRLF
+	cQry += "  AND CT2_SBLOTE = '" + cSbLote + "' " + CRLF
+	cQry += "  AND CT2_HIST LIKE 'SAP " + StrTran(AllTrim(cBelnr), "'", "''") + "%' " + CRLF
+	cQry += "  AND D_E_L_E_T_ = ' ' " + CRLF
+	// O mais recente: o lançamento que acabou de ser gravado
+	cQry += "ORDER BY CT2_DOC DESC, R_E_C_N_O_ "
+
+	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
+	If !(cAlias)->(Eof())
+		cDocGrv := (cAlias)->CT2_DOC
+		nRec    := (cAlias)->RECCT2
+	EndIf
+	(cAlias)->(DbCloseArea())
+
+Return nRec
+
+/*
 MarcaDoc - grava o STATUS em todas as linhas de um documento (IFNUM)
-S = lançamento gravado / E = erro
+S = lançamento gravado / E = erro / D = duplicado (reenvio do SAP)
 */
 Static Function MarcaDoc(cIfNum, cStatus)
 
@@ -945,7 +1092,7 @@ Static Function MarcaDoc(cIfNum, cStatus)
 Return
 
 /*
-MarcaAprov - grava o STATUS da linha lida (S = gravou / E = erro)
+MarcaAprov - grava o STATUS da linha lida (S = gravou / E = erro / D = duplicado)
 */
 Static Function MarcaAprov(cIfNum, cIfItm, cStatus)
 
