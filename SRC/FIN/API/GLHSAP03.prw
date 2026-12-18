@@ -34,6 +34,22 @@ Parâmetros (SX6, tipo Caractere):
       no CT2_ZZIFTM.
       Os títulos (SE1/SE2) gravam o IFNUM no E1_ZZIFNU / E2_ZZIFNU,
       para conferir depois na DOC MAP se o título foi contabilizado.
+18/12/2026: MUDANÇA DE REGRA - todos os documentos do SAP vão para a
+      CT2 (qualquer BLART: DR, KR, ZR, BF, DZ, KZ, SA, ZP...). O job não
+      cria mais títulos (SE1/SE2); as funções de título ficaram no
+      fonte, mas não são mais chamadas.
+      Cada lançamento gravado é registrado na
+      TOTVS_IF_RC_DOC_MAPPING (Key Map):
+        SAP_KEY   = IFNUM do SAP
+        TOTVS_KEY = 'TOT' + filial + data + lote + sublote + documento
+                    do lançamento na CT2 (mesmo padrão do IFNUM da ZZJ)
+        CT2_KEY   = CT2_KEY que veio na APPROVAL (se veio); senão vazio
+        SENDYN    = 'Y'
+      Se o IFNUM já existir no Key Map, o lançamento é gravado normal
+      (inclusive FT), mas o registro do Key Map NÃO é alterado: o log
+      da ZZL avisa que ele já existia.
+      Parâmetro novo (opcional): MV_XMAPTAB - tabela do Key Map
+      (padrão PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_DOC_MAPPING)
 ************************************************************************/
 
 /*
@@ -111,6 +127,7 @@ Parâmetros (SX6, tipo Caractere):
 */
 
 #Define TAB_APR "PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_DOC_FOR_APPROVAL"
+#Define TAB_MAP "PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_DOC_MAPPING"
 
 User Function JGLHSAP03()
 
@@ -195,27 +212,17 @@ User Function GLHSAP03(aParam)
 	Local cEmpresa   := "01"     // Empresa (usado se nao vier do Schedule)
 	Local cFilialEmp := "01"     // Filial  (usado se nao vier do Schedule)
 	Local lAbriuAmb  := .F.
-	Local aLinhas    := {}
-	Local aDados     := {}
-	Local cErro      := ""
-	Local lOk        := .F.
-	Local nI         := 0
-	Local nOk        := 0
-	Local nErro      := 0
-	Local nDocCtb    := 0     // documentos SA e ZP lidos para a CT2
+	Local nDocCtb    := 0     // documentos lidos para a CT2
 	Local nOkCtb     := 0     // lançamentos gravados na CT2
 	Local nErroCtb   := 0     // lançamentos com erro
 	Local nZpCtb     := 0     // documentos ZP (pagamento) lidos para a CT2
 	Local nZpOk      := 0     // documentos ZP gravados na CT2
-	Local nDup       := 0     // linhas ignoradas: documento já importado por outro IFNUM
-	Local cIfnAnt    := ""    // IFNUM que já importou o documento
-	Local cTabTit    := ""
-	Local nRecTit    := 0
-	Local aEnvio     := {}
+	Local nDup       := 0     // documentos ignorados: já importados por outro IFNUM
+	Local nMapOk     := 0     // lançamentos registrados no Key Map (DOC_MAPPING)
 	Local lJob       := .F.
 	Local aPergs     := {}
 	Local aRet       := {}
-	Local aFiltro    := {"", "", "", CtoD(""), CtoD("")}   // BELNR, IFNUM, tipo (REC/PAY), data de, data até (BUDAT) - vazio = todos
+	Local aFiltro    := {"", "", "", CtoD(""), CtoD("")}   // BELNR, IFNUM, (sem uso), data de, data até (BUDAT) - vazio = todos
 
 	// Quando roda pelo Schedule, empresa e filial chegam no aParam
 	If ValType(aParam) == "A" .And. Len(aParam) >= 2
@@ -237,18 +244,17 @@ User Function GLHSAP03(aParam)
 		// Filtros opcionais: em branco = todos
 		aAdd(aPergs, {1, "Documento SAP (BELNR)", Space(10), "@!", "", "", "", 60 , .F.})
 		aAdd(aPergs, {1, "IFNUM"                , Space(30), "@!", "", "", "", 120, .F.})
-		aAdd(aPergs, {1, "Tipo (REC, PAY ou CTB)", Space(3) , "@!", "", "", "", 30 , .F.})
 		aAdd(aPergs, {1, "Data lanc. SAP de"    , CtoD("") , ""  , "", "", "", 50 , .F.})
 		aAdd(aPergs, {1, "Data lanc. SAP ate"   , CtoD("") , ""  , "", "", "", 50 , .F.})
 
-		If !ParamBox(aPergs, "Criar títulos a partir do SAP - filtros (em branco = todos)", @aRet)
+		If !ParamBox(aPergs, "Lançamentos contábeis do SAP - filtros (em branco = todos)", @aRet)
 			If lAbriuAmb
 				RpcClearEnv()
 			EndIf
 			Return
 		EndIf
 
-		aFiltro := {AllTrim(aRet[1]), AllTrim(aRet[2]), Upper(AllTrim(aRet[3])), aRet[4], aRet[5]}
+		aFiltro := {AllTrim(aRet[1]), AllTrim(aRet[2]), "", aRet[3], aRet[4]}
 
 		If !Empty(aFiltro[4]) .And. !Empty(aFiltro[5]) .And. aFiltro[5] < aFiltro[4]
 			MsgStop("A 'Data ate' não pode ser menor que a 'Data de'.", "GLHSAP03")
@@ -258,15 +264,6 @@ User Function GLHSAP03(aParam)
 			Return
 		EndIf
 
-		// REC = só títulos a receber / PAY = só títulos a pagar /
-		// CTB = só lançamentos contábeis (documentos SA) / em branco = tudo
-		If !Empty(aFiltro[3]) .And. !(aFiltro[3] $ "REC|PAY|CTB")
-			MsgStop("Tipo deve ser REC, PAY, CTB ou em branco (todos).", "GLHSAP03")
-			If lAbriuAmb
-				RpcClearEnv()
-			EndIf
-			Return
-		EndIf
 	EndIf
 
 	// Impede que duas execucoes do job rodem ao mesmo tempo
@@ -283,91 +280,26 @@ User Function GLHSAP03(aParam)
 
 	ConOut("[GLHSAP03] Inicio: " + DtoC(Date()) + " " + Time())
 
-	// 1) Linhas pendentes da tabela de APPROVAL
-	//    Tipo CTB na tela = só contabilidade: não lê os títulos
-	If aFiltro[3] <> "CTB"
-		aLinhas := LeAprov(aFiltro)
-	EndIf
-	ConOut("[GLHSAP03] Linhas pendentes: " + cValToChar(Len(aLinhas)))
-
-	// 2) Grava um titulo por linha
-	For nI := 1 To Len(aLinhas)
-
-		cErro := ""
-
-		// Reenvio do SAP: o mesmo documento/item já virou título por outro IFNUM
-		cIfnAnt := JaImport(aLinhas[nI][1], aLinhas[nI][15], aLinhas[nI][17], aLinhas[nI][2])
-		If !Empty(cIfnAnt)
-			nDup++
-			MarcaAprov(aLinhas[nI][1], aLinhas[nI][2], "D")
-			U_GLH07LOG(IIf(aLinhas[nI][3] == "REC", "02", "03"), "1", ;
-			           "Ignorado: documento ja importado pelo IFNUM " + cIfnAnt + " (reenvio do SAP)", ;
-			           IIf(aLinhas[nI][3] == "REC", "SE1", "SE2"), "", ;
-			           aLinhas[nI][1] + "/" + aLinhas[nI][2], 0, ;
-			           {{"IFNUM", aLinhas[nI][1]}, {"IFITM", aLinhas[nI][2]}, {"BELNR", aLinhas[nI][15]}}, ;
-			           "Ja importado pelo IFNUM " + cIfnAnt, "GLHSAP03")
-			Loop
-		EndIf
-
-		If aLinhas[nI][3] == "REC"
-			aDados := MapeiaSE1(aLinhas[nI], @cErro)
-			lOk    := Empty(cErro) .And. GrvTitRec(aDados, @cErro)
-		Else
-			aDados := MapeiaSE2(aLinhas[nI], @cErro)
-			lOk    := Empty(cErro) .And. GrvTitPag(aDados, @cErro)
-		EndIf
-
-		If lOk
-			nOk++
-			MarcaAprov(aLinhas[nI][1], aLinhas[nI][2], "S")
-		Else
-			nErro++
-			MarcaAprov(aLinhas[nI][1], aLinhas[nI][2], "E")
-			ConOut("[GLHSAP03] ERRO " + aLinhas[nI][1] + "/" + aLinhas[nI][2] + ": " + cErro)
-		EndIf
-
-		// Log na ZZL: 02 = Criar Receber / 03 = Criar Pagar
-		cTabTit := IIf(aLinhas[nI][3] == "REC", "SE1", "SE2")
-		nRecTit := IIf(lOk, (cTabTit)->(Recno()), 0)   // depois da inclusao a tabela fica no titulo novo
-
-		// O que foi enviado: linha da APPROVAL + campos do titulo
-		aEnvio := {{"IFNUM", aLinhas[nI][1]}, {"IFITM", aLinhas[nI][2]}}
-		aEval(aDados, {|x| aAdd(aEnvio, x)})
-
-		// Chave do log: CT2_KEY; se não tiver (documento do SAP), IFNUM/IFITM
-		U_GLH07LOG(IIf(cTabTit == "SE1", "02", "03"), IIf(lOk, "1", "2"), ;
-		           IIf(lOk, "Titulo gravado com sucesso", cErro), ;
-		           cTabTit, xFilial(cTabTit), ;
-		           IIf(Empty(aLinhas[nI][4]), aLinhas[nI][1] + "/" + aLinhas[nI][2], aLinhas[nI][4]), nRecTit, ;
-		           aEnvio, ;
-		           IIf(lOk, "Titulo gravado com sucesso", cErro), "GLHSAP03")
-
-	Next nI
-
-	// 3) Documentos SA sem cliente/fornecedor e documentos ZP (pagamento):
-	//    lançamento contábil na CT2
-	//    Tipo REC ou PAY na tela = só títulos, então pula esta etapa
-	If Empty(aFiltro[3]) .Or. aFiltro[3] == "CTB"
-		ProcCtb(aFiltro, @nDocCtb, @nOkCtb, @nErroCtb, @nDup, @nZpCtb, @nZpOk)
-	EndIf
+	// 18/12: todos os documentos do SAP viram lançamento contábil na CT2.
+	// Não cria mais títulos (SE1/SE2).
+	ProcCtb(aFiltro, @nDocCtb, @nOkCtb, @nErroCtb, @nDup, @nZpCtb, @nZpOk, @nMapOk)
 
 	ConOut("[GLHSAP03] Fim: " + DtoC(Date()) + " " + Time() + ;
-	       " - Gravados: " + cValToChar(nOk) + " - Com erro: " + cValToChar(nErro) + ;
+	       " - Documentos lidos: " + cValToChar(nDocCtb) + ;
 	       " - Lanc. CT2 gravados: " + cValToChar(nOkCtb) + " - Com erro: " + cValToChar(nErroCtb) + ;
 	       " - ZP lidos: " + cValToChar(nZpCtb) + " - ZP gravados: " + cValToChar(nZpOk) + ;
-	       " - Ignorados (reenvio): " + cValToChar(nDup))
+	       " - Ignorados (reenvio): " + cValToChar(nDup) + ;
+	       " - Key Map gravados: " + cValToChar(nMapOk))
 
 	UnLockByName("GLHSAP03", .F., .F.)
 
-	// Pelo menu: mostra o resumo (o detalhe de cada título fica na ZZL - GLHSAP07)
+	// Pelo menu: mostra o resumo (o detalhe de cada lançamento fica na ZZL - GLHSAP07)
 	If !lJob
-		MsgInfo("Linhas lidas: " + cValToChar(Len(aLinhas)) + CRLF + ;
-		        "Títulos gravados: " + cValToChar(nOk) + CRLF + ;
-		        "Com erro: " + cValToChar(nErro) + CRLF + CRLF + ;
-		        "Documentos SA/ZP (contábil) lidos: " + cValToChar(nDocCtb) + CRLF + ;
+		MsgInfo("Documentos lidos: " + cValToChar(nDocCtb) + CRLF + ;
 		        "Lançamentos gravados na CT2: " + cValToChar(nOkCtb) + CRLF + ;
 		        "   - sendo ZP (pagamento): " + cValToChar(nZpCtb) + " lidos / " + cValToChar(nZpOk) + " gravados" + CRLF + ;
-		        "Com erro: " + cValToChar(nErroCtb) + CRLF + CRLF + ;
+		        "Com erro: " + cValToChar(nErroCtb) + CRLF + ;
+		        "Registrados no Key Map (DOC_MAPPING): " + cValToChar(nMapOk) + CRLF + CRLF + ;
 		        "Ignorados (já importados, reenvio do SAP): " + cValToChar(nDup) + CRLF + CRLF + ;
 		        "Detalhes na tela de logs (GLHSAP07).", "GLHSAP03")
 	EndIf
@@ -683,7 +615,7 @@ documento (IFNUM).
 Devolve por referência: documentos lidos, gravados e com erro,
 e quantos ZP foram lidos (nZpCtb) e gravados (nZpOk).
 */
-Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb, nDup, nZpCtb, nZpOk)
+Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb, nDup, nZpCtb, nZpOk, nMapOk)
 
 	Local aDocs   := LeDocCtb(aFiltro)
 	Local nI      := 0
@@ -693,9 +625,11 @@ Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb, nDup, nZpCtb, nZpOk)
 	Local aEnvio  := {}
 	Local cDocGrv := ""   // documento que a CTBA102 deu ao lançamento
 	Local cIfnAnt := ""
+	Local cMsgLog := ""
+	Local cErrMap := ""
 
 	nDocCtb := Len(aDocs)
-	ConOut("[GLHSAP03] Documentos SA/ZP para a CT2: " + cValToChar(nDocCtb))
+	ConOut("[GLHSAP03] Documentos para a CT2: " + cValToChar(nDocCtb))
 
 	For nI := 1 To Len(aDocs)
 
@@ -703,6 +637,7 @@ Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb, nDup, nZpCtb, nZpOk)
 		nRecCt2 := 0
 		aEnvio  := {}
 		cDocGrv := ""
+		cErrMap := ""
 
 		// Conta os documentos de pagamento (BLART ZP)
 		If aDocs[nI][6] == "ZP"
@@ -730,29 +665,43 @@ Static Function ProcCtb(aFiltro, nDocCtb, nOkCtb, nErroCtb, nDup, nZpCtb, nZpOk)
 				nZpOk++
 			EndIf
 			MarcaDoc(aDocs[nI][1], "S")
+			// Registra o lançamento no Key Map (SAP_KEY x TOTVS_KEY x CT2_KEY)
+			If GrvMapa(aDocs[nI][1], aDocs[nI][7], nRecCt2, @cErrMap)
+				nMapOk++
+			Else
+				ConOut("[GLHSAP03] ERRO Key Map " + aDocs[nI][1] + ": " + cErrMap)
+			EndIf
 		Else
 			nErroCtb++
 			MarcaDoc(aDocs[nI][1], "E")
 			ConOut("[GLHSAP03] ERRO CT2 " + aDocs[nI][1] + ": " + cErro)
 		EndIf
 
+		// Mensagem do log: avisa também se o lançamento gravou mas o Key Map não
+		If lOk
+			cMsgLog := "Lancamento contabil gravado com sucesso - doc " + cDocGrv
+			If !Empty(cErrMap)
+				cMsgLog += " - ERRO no Key Map: " + cErrMap
+			EndIf
+		Else
+			cMsgLog := cErro
+		EndIf
+
 		// Log na ZZL: 10 = Lanc. Contabil SAP. Chave = IFNUM (o documento inteiro)
-		U_GLH07LOG("10", IIf(lOk, "1", "2"), ;
-		           IIf(lOk, "Lancamento contabil gravado com sucesso - doc " + cDocGrv, cErro), ;
+		U_GLH07LOG("10", IIf(lOk, "1", "2"), cMsgLog, ;
 		           "CT2", xFilial("CT2"), aDocs[nI][1], nRecCt2, ;
-		           aEnvio, ;
-		           IIf(lOk, "Lancamento contabil gravado com sucesso - doc " + cDocGrv, cErro), "GLHSAP03")
+		           aEnvio, cMsgLog, "GLHSAP03")
 
 	Next nI
 
 Return
 
 /*
-LeDocCtb - lê os documentos pendentes que viram lançamento contábil:
- - SA que não têm linha de cliente nem de fornecedor (nenhuma KOART D ou K)
- - ZP (pagamento), mesmo com linha de fornecedor (KOART K)
+LeDocCtb - lê os documentos pendentes que viram lançamento contábil.
+18/12: todos os documentos pendentes (qualquer BLART / KOART).
 Devolve um item por documento:
- { IFNUM, BELNR, BUDAT, { linhas }, GJAHR, BLART }
+ { IFNUM, BELNR, BUDAT, { linhas }, GJAHR, BLART, CT2_KEY }
+ CT2_KEY: o primeiro CT2_KEY preenchido nas linhas do documento (ou vazio)
 Cada linha: { IFITM, DC, DEBITO, CREDIT, CCUSTO, VALOR, TEXTO, FILIAL }
 */
 Static Function LeDocCtb(aFiltro)
@@ -777,17 +726,12 @@ Static Function LeDocCtb(aFiltro)
 	cQry += "  VALOR  = ISNULL(A.VALOR, 0), " + CRLF
 	// Histórico: texto do item; se vazio, o do cabeçalho
 	cQry += "  TEXTO  = ISNULL(NULLIF(LTRIM(RTRIM(A.SGTXT)), ''), ISNULL(LTRIM(RTRIM(A.BKTXT)), '')), " + CRLF
-	cQry += "  FILIAL = ISNULL(LTRIM(RTRIM(A.FILIAL)), '') " + CRLF
+	cQry += "  FILIAL = ISNULL(LTRIM(RTRIM(A.FILIAL)), ''), " + CRLF
+	// Sem LTRIM: a chave começa pela filial, que pode vir em branco
+	cQry += "  CT2KEY = ISNULL(RTRIM(A.CT2_KEY), '') " + CRLF
 	cQry += "FROM " + cTabela + " A " + CRLF
+	// 18/12: todos os documentos pendentes vão para a CT2 (qualquer BLART)
 	cQry += "WHERE ISNULL(A.[STATUS], '') = '' " + CRLF
-	cQry += "  AND ISNULL(A.CT2_KEY, '') = '' " + CRLF
-	// SA: documento inteiro sem cliente e sem fornecedor
-	// ZP: pagamento - entra o documento inteiro, mesmo com linha de fornecedor (K)
-	cQry += "  AND ( ( A.BLART = 'SA' " + CRLF
-	cQry += "          AND NOT EXISTS (SELECT 1 FROM " + cTabela + " B " + CRLF
-	cQry += "                          WHERE B.IFNUM = A.IFNUM " + CRLF
-	cQry += "                            AND B.KOART IN ('D', 'K')) ) " + CRLF
-	cQry += "     OR A.BLART = 'ZP' ) " + CRLF
 	// Só os documentos da filial em que o job está rodando
 	cQry += "  AND (ISNULL(A.FILIAL, '') = '' OR LTRIM(RTRIM(A.FILIAL)) = '" + AllTrim(cFilAnt) + "') " + CRLF
 	// Filtros da tela (em branco = todos)
@@ -811,8 +755,13 @@ Static Function LeDocCtb(aFiltro)
 
 		// Documento novo: abre um item com as linhas vazias
 		If (cAlias)->IFNUM <> cDocAnt
-			aAdd(aRet, {(cAlias)->IFNUM, (cAlias)->BELNR, (cAlias)->BUDAT, {}, (cAlias)->GJAHR, (cAlias)->BLART})
+			aAdd(aRet, {(cAlias)->IFNUM, (cAlias)->BELNR, (cAlias)->BUDAT, {}, (cAlias)->GJAHR, (cAlias)->BLART, ""})
 			cDocAnt := (cAlias)->IFNUM
+		EndIf
+
+		// Guarda o CT2_KEY do documento (o primeiro que vier preenchido)
+		If Empty(aTail(aRet)[7]) .And. !Empty((cAlias)->CT2KEY)
+			aTail(aRet)[7] := (cAlias)->CT2KEY
 		EndIf
 
 		aAdd(aTail(aRet)[4], { ;
@@ -1038,6 +987,70 @@ Static Function JaImport(cIfNum, cBelnr, cGjahr, cIfItm)
 	(cAlias)->(DbCloseArea())
 
 Return cRet
+
+/*
+GrvMapa - registra o lançamento gravado na TOTVS_IF_RC_DOC_MAPPING (Key Map)
+cSapKey : IFNUM do SAP (SAP_KEY, chave da tabela)
+cCt2Key : CT2_KEY que veio na APPROVAL (vazio = grava NULL)
+nRecCt2 : RECNO da primeira linha do lançamento na CT2
+cErro   : (por referência) mensagem de erro
+Só inclui. Se o SAP_KEY já existir, NÃO altera (devolve erro):
+o registro que já existe é de outro lançamento e não pode ser perdido.
+Retorno: .T. gravou / .F. não gravou
+*/
+Static Function GrvMapa(cSapKey, cCt2Key, nRecCt2, cErro)
+
+	Local aArea     := GetArea()
+	Local cTabMap   := AllTrim(SuperGetMV("MV_XMAPTAB", .F., TAB_MAP))
+	Local cTotvsKey := ""
+	Local cCpoCt2   := ""
+	Local cSql      := ""
+	Local cQry      := ""
+	Local cAlias    := ""
+	Local lExiste   := .F.
+
+	cSapKey := AllTrim(cSapKey)
+	cCt2Key := RTrim(cCt2Key)
+
+	If nRecCt2 <= 0
+		cErro := "Lancamento nao localizado na CT2 para montar o TOTVS_KEY."
+		RestArea(aArea)
+		Return .F.
+	EndIf
+
+	// TOTVS_KEY: 'TOT' + filial + data + lote + sublote + documento (igual ao IFNUM da ZZJ)
+	CT2->(DbGoTo(nRecCt2))
+	cTotvsKey := "TOT" + CT2->CT2_FILIAL + DtoS(CT2->CT2_DATA) + CT2->CT2_LOTE + CT2->CT2_SBLOTE + CT2->CT2_DOC
+
+	// CT2_KEY: só se veio na APPROVAL; senão grava NULL
+	cCpoCt2 := IIf(Empty(cCt2Key), "NULL", "'" + StrTran(cCt2Key, "'", "''") + "'")
+
+	// Já existe esse SAP_KEY? (reprocessamento)
+	cAlias := GetNextAlias()
+	cQry := "SELECT COUNT(*) QTD FROM " + cTabMap + " " + ;
+	        "WHERE SAP_KEY = '" + StrTran(cSapKey, "'", "''") + "' "
+	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
+	lExiste := (cAlias)->QTD > 0
+	(cAlias)->(DbCloseArea())
+
+	If lExiste
+		cErro := "SAP_KEY " + cSapKey + " ja existe no Key Map. Registro nao alterado."
+		RestArea(aArea)
+		Return .F.
+	EndIf
+
+	cSql := "INSERT INTO " + cTabMap + " (SAP_KEY, TOTVS_KEY, CT2_KEY, SENDYN) " + ;
+	        "VALUES ('" + StrTran(cSapKey, "'", "''") + "', '" + cTotvsKey + "', " + cCpoCt2 + ", 'Y')"
+
+	If TcSqlExec(cSql) < 0
+		cErro := "Erro ao gravar no Key Map: " + TcSqlError()
+		RestArea(aArea)
+		Return .F.
+	EndIf
+
+	RestArea(aArea)
+
+Return .T.
 
 /*
 LocCt2 - acha o lançamento que acabou de ser gravado pela CTBA102,
