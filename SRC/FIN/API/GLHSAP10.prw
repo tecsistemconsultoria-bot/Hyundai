@@ -12,6 +12,13 @@ Info: API que o Fluig chama para devolver as aprovações dos clientes
       (SA1) e fornecedores (SA2) enviados pelo GLHSAP09.
         POST /glhsap10/clientes      -> atualiza a SA1
         POST /glhsap10/fornecedores  -> atualiza a SA2
+      21/12/2026: consultas
+        GET  /glhsap10/clientes      -> consulta a SA1
+        GET  /glhsap10/fornecedores  -> consulta a SA2
+        Filtro opcional ?cnpj= (só números). Sem cnpj = lista
+        paginada (?page=1&pageSize=50, máximo 500 por página).
+        Cada cadastro vem no mesmo formato do envio do GLHSAP09
+        (U_GLH09CAD), mais o status e o motivo do Fluig.
       Para cada item: aprovado = A, reprovado = R no campo XFLUIG,
       e grava o motivo no campo XMOTFL (limpa quando aprovado).
       Cada item gera um log na ZZL (evento 06 - Cliente ou
@@ -44,10 +51,29 @@ Info: API que o Fluig chama para devolver as aprovações dos clientes
 
 WSRESTFUL GLHSAP10 DESCRIPTION "Aprovacoes do Fluig - clientes e fornecedores"
 
+	WSDATA cnpj     AS STRING  OPTIONAL
+	WSDATA page     AS INTEGER OPTIONAL
+	WSDATA pageSize AS INTEGER OPTIONAL
+
+	WSMETHOD GET CLIENTES      DESCRIPTION "Consulta clientes"     WSSYNTAX "/glhsap10/clientes?cnpj=&page=&pageSize="     PATH "/glhsap10/clientes"
+	WSMETHOD GET FORNECEDORES  DESCRIPTION "Consulta fornecedores" WSSYNTAX "/glhsap10/fornecedores?cnpj=&page=&pageSize=" PATH "/glhsap10/fornecedores"
+
 	WSMETHOD POST CLIENTES     DESCRIPTION "Recebe as aprovacoes de clientes"     WSSYNTAX "/glhsap10/clientes"     PATH "/glhsap10/clientes"
 	WSMETHOD POST FORNECEDORES DESCRIPTION "Recebe as aprovacoes de fornecedores" WSSYNTAX "/glhsap10/fornecedores" PATH "/glhsap10/fornecedores"
 
 END WSRESTFUL
+
+/*
+GET /glhsap10/clientes
+*/
+WSMETHOD GET CLIENTES WSRECEIVE cnpj, page, pageSize WSSERVICE GLHSAP10
+Return Consulta(Self, "SA1")
+
+/*
+GET /glhsap10/fornecedores
+*/
+WSMETHOD GET FORNECEDORES WSRECEIVE cnpj, page, pageSize WSSERVICE GLHSAP10
+Return Consulta(Self, "SA2")
 
 /*
 POST /glhsap10/clientes
@@ -112,6 +138,148 @@ Static Function Recebe(oWs, cAlias)
 	oWs:SetResponse(EncodeUTF8(oResp:ToJson()))
 
 Return .T.
+
+/*
+Consulta - GET de clientes (SA1) ou fornecedores (SA2)
+Resposta:
+ { "items": [ {cadastro}, ... ], "page": 1, "pageSize": 50,
+   "total": 123, "hasNext": true }
+*/
+Static Function Consulta(oWs, cAlias)
+
+	Local cErro    := ""
+	Local lRet     := .F.
+	Local bErroAnt := ErrorBlock({|oErr| cErro := oErr:Description + " | " + oErr:ErrorStack, Break(oErr)})
+
+	// Se der erro no meio, devolve o texto do erro na resposta (em vez de um 500 vazio)
+	Begin Sequence
+		lRet := ConsExec(oWs, cAlias)
+	Recover
+		lRet := .F.
+	End Sequence
+
+	ErrorBlock(bErroAnt)
+
+	If !Empty(cErro)
+		ConOut("[GLHSAP10] ERRO no GET " + cAlias + ": " + cErro)
+		SetRestFault(500, EncodeUTF8(Left(cErro, 2000)))
+		lRet := .F.
+	EndIf
+
+Return lRet
+
+/*
+ConsExec - executa a consulta (chamada pela Consulta, que trata o erro)
+*/
+Static Function ConsExec(oWs, cAlias)
+
+	Local aArea     := GetArea()
+	Local cPref     := IIf(cAlias == "SA1", "A1_", "A2_")
+	Local cCnpj     := ""
+	Local nPage     := 1
+	Local nPageSize := 50
+	Local nTotal    := 0
+	Local cWhere    := ""
+	Local cQry      := ""
+	Local cTmp      := ""
+	Local oResp     := JsonObject():New()
+	Local oCad      := Nil
+	Local aItems    := {}
+
+	oWs:SetContentType("application/json")
+
+	// ---------- Parâmetros da URL ----------
+	If ValType(oWs:cnpj) == "C"
+		cCnpj := SoNumeros(oWs:cnpj)   // só números (também evita SQL injection)
+	EndIf
+	If ValType(oWs:page) == "N" .And. oWs:page > 0
+		nPage := Int(oWs:page)
+	EndIf
+	If ValType(oWs:pageSize) == "N" .And. oWs:pageSize > 0
+		nPageSize := Min(Int(oWs:pageSize), 500)
+	EndIf
+
+	// Com CNPJ: busca só ele (página única)
+	If !Empty(cCnpj)
+		nPage     := 1
+		nPageSize := 500
+	EndIf
+
+	// ---------- Filtro ----------
+	cWhere := " WHERE " + cPref + "FILIAL = '" + xFilial(cAlias) + "' " + CRLF
+	cWhere += "   AND D_E_L_E_T_ = ' ' " + CRLF
+	If !Empty(cCnpj)
+		cWhere += "   AND " + cPref + "CGC = '" + cCnpj + "' " + CRLF
+	EndIf
+
+	// ---------- Total de registros ----------
+	cTmp := GetNextAlias()
+	cQry := "SELECT COUNT(*) TOTAL FROM " + RetSqlName(cAlias) + CRLF + cWhere
+	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cTmp, .F., .T.)
+	nTotal := (cTmp)->TOTAL
+	(cTmp)->(DbCloseArea())
+
+	// ---------- Página pedida ----------
+	cTmp := GetNextAlias()
+	cQry := "SELECT R_E_C_N_O_ RECCAD FROM " + RetSqlName(cAlias) + CRLF + cWhere
+	cQry += " ORDER BY " + cPref + "COD, " + cPref + "LOJA " + CRLF
+	cQry += " OFFSET " + cValToChar((nPage - 1) * nPageSize) + " ROWS " + ;
+	        "FETCH NEXT " + cValToChar(nPageSize) + " ROWS ONLY "
+
+	// >>> BREAKPOINT: confira a cQry
+	ConOut("[GLHSAP10] GET " + cAlias + " - cnpj: " + IIf(Empty(cCnpj), "(todos)", cCnpj) + ;
+	       " - pagina " + cValToChar(nPage) + " de " + cValToChar(nPageSize))
+
+	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cTmp, .F., .T.)
+
+	DbSelectArea(cAlias)
+
+	While !(cTmp)->(Eof())
+
+		(cAlias)->(DbGoTo((cTmp)->RECCAD))
+
+		// Mesmo formato do envio ao Fluig (GLHSAP09)
+		oCad := U_GLH09CAD(cAlias)
+
+		// Mais o status e o motivo do Fluig
+		oCad["statusFluig"] := AllTrim(LeCampo(cAlias, cPref + "XFLUIG"))
+		oCad["motivoFluig"] := AllTrim(LeCampo(cAlias, cPref + "XMOTFL"))
+
+		aAdd(aItems, oCad)
+
+		(cTmp)->(DbSkip())
+
+	EndDo
+
+	(cTmp)->(DbCloseArea())
+
+	oResp["items"]    := aItems
+	oResp["page"]     := nPage
+	oResp["pageSize"] := nPageSize
+	oResp["total"]    := nTotal
+	oResp["hasNext"]  := (nPage * nPageSize) < nTotal
+
+	oWs:SetResponse(EncodeUTF8(oResp:ToJson()))
+
+	RestArea(aArea)
+
+Return .T.
+
+/*
+SoNumeros - devolve só os números do texto
+*/
+Static Function SoNumeros(cTexto)
+
+	Local cRet := ""
+	Local nI   := 0
+
+	For nI := 1 To Len(cTexto)
+		If IsDigit(SubStr(cTexto, nI, 1))
+			cRet += SubStr(cTexto, nI, 1)
+		EndIf
+	Next nI
+
+Return cRet
 
 /*
 GravaAprov - grava UMA aprovação no cadastro (SA1 ou SA2)
