@@ -44,12 +44,16 @@ Parâmetros (SX6, tipo Caractere):
         TOTVS_KEY = 'TOT' + filial + data + lote + sublote + documento
                     do lançamento na CT2 (mesmo padrão do IFNUM da ZZJ)
         CT2_KEY   = CT2_KEY que veio na APPROVAL (se veio); senão vazio
-        SENDYN    = 'Y'
+        SENDYN    = ''
       Se o IFNUM já existir no Key Map, o lançamento é gravado normal
       (inclusive FT), mas o registro do Key Map NÃO é alterado: o log
       da ZZL avisa que ele já existia.
       Parâmetro novo (opcional): MV_XMAPTAB - tabela do Key Map
       (padrão PROTHEUS_SAP_EAI.dbo.TOTVS_IF_RC_DOC_MAPPING)
+22/12/2026: conferência do Key Map (ConfMapa) no fim de cada execução:
+      todo documento do SAP que está na CT2 e não está na DOC_MAPPING
+      é registrado nela. O lançamento passa a ser localizado na CT2
+      pelo IFNUM (CT2_ZZIFNU), e não mais pelo histórico.
 ************************************************************************/
 
 /*
@@ -219,6 +223,8 @@ User Function GLHSAP03(aParam)
 	Local nZpOk      := 0     // documentos ZP gravados na CT2
 	Local nDup       := 0     // documentos ignorados: já importados por outro IFNUM
 	Local nMapOk     := 0     // lançamentos registrados no Key Map (DOC_MAPPING)
+	Local nMapConf   := 0     // registrados no Key Map pela conferência (faltavam)
+	Local nMapPend   := 0     // estão na CT2 e continuam sem registro no Key Map
 	Local lJob       := .F.
 	Local aPergs     := {}
 	Local aRet       := {}
@@ -284,12 +290,17 @@ User Function GLHSAP03(aParam)
 	// Não cria mais títulos (SE1/SE2).
 	ProcCtb(aFiltro, @nDocCtb, @nOkCtb, @nErroCtb, @nDup, @nZpCtb, @nZpOk, @nMapOk)
 
+	// 22/12: grava no Key Map o que está na CT2 e ainda não foi registrado
+	ConfMapa(@nMapConf, @nMapPend)
+
 	ConOut("[GLHSAP03] Fim: " + DtoC(Date()) + " " + Time() + ;
 	       " - Documentos lidos: " + cValToChar(nDocCtb) + ;
 	       " - Lanc. CT2 gravados: " + cValToChar(nOkCtb) + " - Com erro: " + cValToChar(nErroCtb) + ;
 	       " - ZP lidos: " + cValToChar(nZpCtb) + " - ZP gravados: " + cValToChar(nZpOk) + ;
 	       " - Ignorados (reenvio): " + cValToChar(nDup) + ;
-	       " - Key Map gravados: " + cValToChar(nMapOk))
+	       " - Key Map gravados: " + cValToChar(nMapOk) + ;
+	       " - Key Map na conferencia: " + cValToChar(nMapConf) + ;
+	       " - Sem Key Map: " + cValToChar(nMapPend))
 
 	UnLockByName("GLHSAP03", .F., .F.)
 
@@ -299,7 +310,9 @@ User Function GLHSAP03(aParam)
 		        "Lançamentos gravados na CT2: " + cValToChar(nOkCtb) + CRLF + ;
 		        "   - sendo ZP (pagamento): " + cValToChar(nZpCtb) + " lidos / " + cValToChar(nZpOk) + " gravados" + CRLF + ;
 		        "Com erro: " + cValToChar(nErroCtb) + CRLF + ;
-		        "Registrados no Key Map (DOC_MAPPING): " + cValToChar(nMapOk) + CRLF + CRLF + ;
+		        "Registrados no Key Map (DOC_MAPPING): " + cValToChar(nMapOk) + CRLF + ;
+		        "   - que faltavam e foram gravados na conferência: " + cValToChar(nMapConf) + CRLF + ;
+		        "   - na CT2 e ainda sem Key Map (ver erro no log): " + cValToChar(nMapPend) + CRLF + CRLF + ;
 		        "Ignorados (já importados, reenvio do SAP): " + cValToChar(nDup) + CRLF + CRLF + ;
 		        "Detalhes na tela de logs (GLHSAP07).", "GLHSAP03")
 	EndIf
@@ -943,7 +956,7 @@ Static Function GrvLancCtb(aDoc, cErro, nRec, aEnvio, cDocGrv)
 	Else
 		lRet := .T.
 		// Acha o lançamento gravado (o número do documento é a CTBA102 que escolhe)
-		nRec := LocCt2(dData, cLote, cSbLote, aDoc[2], @cDocGrv)
+		nRec := LocCt2(dData, cLote, cSbLote, aDoc[1], aDoc[2], @cDocGrv, .T.)
 	EndIf
 
 	RestArea(aArea)
@@ -1040,7 +1053,7 @@ Static Function GrvMapa(cSapKey, cCt2Key, nRecCt2, cErro)
 	EndIf
 
 	cSql := "INSERT INTO " + cTabMap + " (SAP_KEY, TOTVS_KEY, CT2_KEY, SENDYN) " + ;
-	        "VALUES ('" + StrTran(cSapKey, "'", "''") + "', '" + cTotvsKey + "', " + cCpoCt2 + ", 'Y')"
+	        "VALUES ('" + StrTran(cSapKey, "'", "''") + "', '" + cTotvsKey + "', " + cCpoCt2 + ", '')"
 
 	If TcSqlExec(cSql) < 0
 		cErro := "Erro ao gravar no Key Map: " + TcSqlError()
@@ -1053,33 +1066,166 @@ Static Function GrvMapa(cSapKey, cCt2Key, nRecCt2, cErro)
 Return .T.
 
 /*
-LocCt2 - acha o lançamento que acabou de ser gravado pela CTBA102,
-pela data, lote, sublote e histórico ("SAP " + BELNR).
-Devolve o RECNO da primeira linha e, por referência, o documento.
+ConfMapa - confere se todo documento do SAP que está na CT2 também está
+no Key Map (DOC_MAPPING) e grava os que faltam.
+Lê os documentos da APPROVAL já processados que não têm SAP_KEY no Key
+Map e procura o lançamento de cada um na CT2. Não usa os filtros da
+tela: confere todos. Não grava nada na CT2.
+nMapConf: (por referência) quantos foram gravados agora
+nMapPend: (por referência) quantos estão na CT2 e continuam sem Key Map
 */
-Static Function LocCt2(dData, cLote, cSbLote, cBelnr, cDocGrv)
+Static Function ConfMapa(nMapConf, nMapPend)
 
-	Local cQry   := ""
+	Local cTabela := AllTrim(SuperGetMV("MV_XAPRTAB", .F., TAB_APR))
+	Local cTabMap := AllTrim(SuperGetMV("MV_XMAPTAB", .F., TAB_MAP))
+	Local cLote   := PadR(AllTrim(SuperGetMV("MV_XAPRLOT", .F., "SAP001")), TamSX3("CT2_LOTE")[1])
+	Local cSbLote := PadR("001", TamSX3("CT2_SBLOTE")[1])
+	Local cQry    := ""
+	Local cAlias  := GetNextAlias()
+	Local aDocs   := {}
+	Local nI      := 0
+	Local nRecCt2 := 0
+	Local cDocGrv := ""
+	Local cErro   := ""
+
+	cQry := "SELECT " + CRLF
+	cQry += "  IFNUM  = LTRIM(RTRIM(A.IFNUM)), " + CRLF
+	cQry += "  BELNR  = MAX(ISNULL(LTRIM(RTRIM(A.BELNR)), '')), " + CRLF
+	cQry += "  BUDAT  = MAX(ISNULL(LTRIM(RTRIM(A.BUDAT)), '')), " + CRLF
+	cQry += "  STADOC = MAX(LTRIM(RTRIM(A.[STATUS]))), " + CRLF
+	// O primeiro CT2_KEY preenchido do documento (mesma regra do LeDocCtb)
+	cQry += "  CT2KEY = ISNULL((SELECT TOP 1 RTRIM(B.CT2_KEY) FROM " + cTabela + " B " + CRLF
+	cQry += "                    WHERE B.IFNUM = A.IFNUM AND ISNULL(B.CT2_KEY, '') <> '' " + CRLF
+	cQry += "                    ORDER BY B.IFITM), '') " + CRLF
+	cQry += "FROM " + cTabela + " A " + CRLF
+	cQry += "WHERE ISNULL(A.[STATUS], '') <> '' " + CRLF
+	cQry += "  AND (ISNULL(A.FILIAL, '') = '' OR LTRIM(RTRIM(A.FILIAL)) = '" + AllTrim(cFilAnt) + "') " + CRLF
+	cQry += "  AND NOT EXISTS (SELECT 1 FROM " + cTabMap + " M " + CRLF
+	cQry += "                   WHERE M.SAP_KEY = LTRIM(RTRIM(A.IFNUM))) " + CRLF
+	cQry += "GROUP BY A.IFNUM " + CRLF
+	cQry += "ORDER BY A.IFNUM "
+
+	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
+
+	While !(cAlias)->(Eof())
+		aAdd(aDocs, {(cAlias)->IFNUM, (cAlias)->BELNR, (cAlias)->BUDAT, (cAlias)->STADOC, (cAlias)->CT2KEY})
+		(cAlias)->(DbSkip())
+	EndDo
+
+	(cAlias)->(DbCloseArea())
+
+	For nI := 1 To Len(aDocs)
+
+		cErro   := ""
+		cDocGrv := ""
+
+		// Pelo histórico só procura se o documento foi gravado (STATUS S)
+		nRecCt2 := LocCt2(DataAprov(aDocs[nI][3], CtoD("")), cLote, cSbLote, aDocs[nI][1], ;
+		                  aDocs[nI][2], @cDocGrv, AllTrim(aDocs[nI][4]) == "S")
+
+		// Não está na CT2 (deu erro, ou é título antigo da SE1/SE2): nada a registrar
+		If nRecCt2 <= 0
+			Loop
+		EndIf
+
+		If GrvMapa(aDocs[nI][1], aDocs[nI][5], nRecCt2, @cErro)
+			nMapConf++
+			MsgLogMap(aDocs[nI][1], "Lancamento contabil gravado com sucesso - doc " + cDocGrv + ;
+			          " - Key Map gravado na conferencia")
+		Else
+			nMapPend++
+			ConOut("[GLHSAP03] ERRO Key Map (conferencia) " + aDocs[nI][1] + ": " + cErro)
+			MsgLogMap(aDocs[nI][1], "Lancamento contabil gravado com sucesso - doc " + cDocGrv + ;
+			          " - ERRO no Key Map: " + cErro)
+		EndIf
+
+	Next nI
+
+Return
+
+/*
+MsgLogMap - troca só a mensagem do log (ZZL, evento 10) do documento.
+Não usa a U_GLH07LOG porque ela apagaria o que foi enviado (ZZL_LOGENV).
+Só mexe em log de sucesso; se não existir log, não faz nada.
+*/
+Static Function MsgLogMap(cIfNum, cMsg)
+
+	Local aArea  := GetArea()
 	Local cAlias := GetNextAlias()
+	Local cQry   := ""
 	Local nRec   := 0
 
-	cQry := "SELECT TOP 1 CT2_DOC, R_E_C_N_O_ AS RECCT2 " + CRLF
-	cQry += "FROM " + RetSqlName("CT2") + " " + CRLF
-	cQry += "WHERE CT2_FILIAL = '" + xFilial("CT2") + "' " + CRLF
-	cQry += "  AND CT2_DATA   = '" + DtoS(dData) + "' " + CRLF
-	cQry += "  AND CT2_LOTE   = '" + cLote + "' " + CRLF
-	cQry += "  AND CT2_SBLOTE = '" + cSbLote + "' " + CRLF
-	cQry += "  AND CT2_HIST LIKE 'SAP " + StrTran(AllTrim(cBelnr), "'", "''") + "%' " + CRLF
-	cQry += "  AND D_E_L_E_T_ = ' ' " + CRLF
-	// O mais recente: o lançamento que acabou de ser gravado
-	cQry += "ORDER BY CT2_DOC DESC, R_E_C_N_O_ "
+	cQry := "SELECT TOP 1 R_E_C_N_O_ RECZZL FROM " + RetSqlName("ZZL") + " "
+	cQry += "WHERE ZZL_FILIAL = '" + xFilial("ZZL") + "' "
+	cQry += "  AND ZZL_EVENTO = '10' AND ZZL_TABELA = 'CT2' AND ZZL_STATUS = '1' "
+	cQry += "  AND ZZL_CHAVE = '" + StrTran(AllTrim(cIfNum), "'", "''") + "' "
+	cQry += "  AND D_E_L_E_T_ = ' ' "
+	cQry += "ORDER BY R_E_C_N_O_ DESC"
 
 	DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry), cAlias, .F., .T.)
 	If !(cAlias)->(Eof())
-		cDocGrv := (cAlias)->CT2_DOC
-		nRec    := (cAlias)->RECCT2
+		nRec := (cAlias)->RECZZL
 	EndIf
 	(cAlias)->(DbCloseArea())
+
+	If nRec > 0
+		DbSelectArea("ZZL")
+		ZZL->(DbGoTo(nRec))
+		RecLock("ZZL", .F.)
+			ZZL->ZZL_MSG := Left(StrTran(cMsg, CRLF, " "), TamSX3("ZZL_MSG")[1])
+		ZZL->(MsUnlock())
+	EndIf
+
+	RestArea(aArea)
+
+Return
+
+/*
+LocCt2 - acha na CT2 o lançamento de um documento do SAP.
+1) Pelo IFNUM (CT2_ZZIFNU), que é gravado em todas as linhas
+2) Se não achar e lHist = .T., pelo histórico ("SAP " + BELNR), só em
+   linhas sem CT2_ZZIFNU (lançamentos antigos, de antes do campo existir)
+Devolve o RECNO da primeira linha e, por referência, o documento.
+*/
+Static Function LocCt2(dData, cLote, cSbLote, cIfNum, cBelnr, cDocGrv, lHist)
+
+	Local cBase  := ""
+	Local cQry   := ""
+	Local cAlias := ""
+	Local cOrdem := "ORDER BY CT2_DOC DESC, R_E_C_N_O_ "   // o documento mais recente
+	Local nRec   := 0
+	Local nI     := 0
+
+	cBase := "SELECT TOP 1 CT2_DOC, R_E_C_N_O_ AS RECCT2 " + CRLF
+	cBase += "FROM " + RetSqlName("CT2") + " " + CRLF
+	cBase += "WHERE CT2_FILIAL = '" + xFilial("CT2") + "' " + CRLF
+	cBase += "  AND CT2_DATA   = '" + DtoS(dData) + "' " + CRLF
+	cBase += "  AND D_E_L_E_T_ = ' ' " + CRLF
+
+	For nI := 1 To IIf(lHist .And. !Empty(cBelnr), 2, 1)
+
+		If nI == 1
+			cQry := cBase + "  AND CT2_ZZIFNU = '" + StrTran(AllTrim(cIfNum), "'", "''") + "' " + CRLF
+		Else
+			cQry := cBase + "  AND CT2_LOTE   = '" + cLote + "' " + CRLF
+			cQry += "  AND CT2_SBLOTE = '" + cSbLote + "' " + CRLF
+			cQry += "  AND CT2_ZZIFNU = ' ' " + CRLF
+			cQry += "  AND CT2_HIST LIKE 'SAP " + StrTran(AllTrim(cBelnr), "'", "''") + "%' " + CRLF
+		EndIf
+
+		cAlias := GetNextAlias()
+		DbUseArea(.T., "TOPCONN", TcGenQry(,, cQry + cOrdem), cAlias, .F., .T.)
+		If !(cAlias)->(Eof())
+			cDocGrv := (cAlias)->CT2_DOC
+			nRec    := (cAlias)->RECCT2
+		EndIf
+		(cAlias)->(DbCloseArea())
+
+		If nRec > 0
+			Exit
+		EndIf
+
+	Next nI
 
 Return nRec
 

@@ -21,6 +21,8 @@ Info: API que o Fluig chama para devolver as aprovações dos clientes
         (U_GLH09CAD), mais o status e o motivo do Fluig.
       Para cada item: aprovado = A, reprovado = R no campo XFLUIG,
       e grava o motivo no campo XMOTFL (limpa quando aprovado).
+      22/12/2026: a lista passou a vir como "aprovacoes_cliente" ou
+      "aprovacoes_fornecedor" (o nome antigo "aprovacoes" ainda vale).
       Cada item gera um log na ZZL (evento 06 - Cliente ou
       07 - Fornecedor).
 ************************************************************************/
@@ -28,7 +30,9 @@ Info: API que o Fluig chama para devolver as aprovações dos clientes
 /*
 +-------------------        GLHSAP10      -------------------------+
 | Corpo que o Fluig envia:                                           |
-|  { "aprovacoes": [                                                 |
+|  Clientes: "aprovacoes_cliente" / Fornecedores:                    |
+|  "aprovacoes_fornecedor"                                           |
+|  { "aprovacoes_cliente": [                                         |
 |      { "codigo": "000123", "loja": "01",                           |
 |        "razaoSocial": "...", "cnpj": "12345678000195",             |
 |        "aprovado": true, "motivo": "" } ] }                        |
@@ -95,6 +99,7 @@ Static Function Recebe(oWs, cAlias)
 
 	Local cBody     := ""
 	Local cErroJson := ""
+	Local cLista    := IIf(cAlias == "SA1", "aprovacoes_cliente", "aprovacoes_fornecedor")
 	Local oBody     := JsonObject():New()
 	Local oResp     := JsonObject():New()
 	Local aAprov    := {}
@@ -121,10 +126,15 @@ Static Function Recebe(oWs, cAlias)
 		Return .F.
 	EndIf
 
-	aAprov := oBody["aprovacoes"]
+	aAprov := oBody[cLista]
+
+	// Nome antigo da lista: continua aceito
+	If ValType(aAprov) <> "A"
+		aAprov := oBody["aprovacoes"]
+	EndIf
 
 	If ValType(aAprov) <> "A" .Or. Len(aAprov) == 0
-		SetRestFault(400, EncodeUTF8("O JSON precisa ter a lista 'aprovacoes' com pelo menos um item."))
+		SetRestFault(400, EncodeUTF8("O JSON precisa ter a lista '" + cLista + "' com pelo menos um item."))
 		Return .F.
 	EndIf
 

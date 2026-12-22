@@ -8,6 +8,9 @@ Static cRetF3Cod := ""
 Cadastro de Aprovadores de Clientes/Fornecedores (Hyundai)
 Cabeçalho: ZZK (cliente ou fornecedor)
 Itens....: ZZI (aprovadores por nível 1, 2 e 3)
+Regra....: com código/loja, a alçada vale só para aquele cliente/fornecedor.
+           Sem código e loja, é a alçada geral do tipo, usada por quem não
+           tem alçada própria (a escolha é feita no GLHSAP09 - BuscaAlc)
 @type User Function
 /*/
 User Function GLHSAP11()
@@ -43,6 +46,10 @@ Static Function ModelDef()
     oStruZZK:SetProperty("ZZK_NOME"  , MODEL_FIELD_WHEN, {|| .T.})
     oStruZZI:SetProperty("ZZI_NOMAPR", MODEL_FIELD_WHEN, {|| .T.})
     oStruZZI:SetProperty("ZZI_EMAIL" , MODEL_FIELD_WHEN, {|| .T.})
+
+    // Código e loja não são obrigatórios: em branco = alçada geral do tipo
+    oStruZZK:SetProperty("ZZK_CODIGO", MODEL_FIELD_OBRIGAT, .F.)
+    oStruZZK:SetProperty("ZZK_LOJA"  , MODEL_FIELD_OBRIGAT, .F.)
 
     // Gatilhos da Razão Social (Tipo, Código e Loja)
     AddGatNome(oStruZZK, "ZZK_TIPO")
@@ -127,14 +134,20 @@ Static Function VldTudo(oModel)
     Local nOper   := oModel:GetOperation()
     Local oMaster := oModel:GetModel("ZZKMASTER")
     Local cTipo   := oMaster:GetValue("ZZK_TIPO")
-    Local cCodigo := oMaster:GetValue("ZZK_CODIGO")
-    Local cLoja   := oMaster:GetValue("ZZK_LOJA")
+    Local cCodigo := PadR(oMaster:GetValue("ZZK_CODIGO"), TamSX3("ZZK_CODIGO")[1])
+    Local cLoja   := PadR(oMaster:GetValue("ZZK_LOJA"), TamSX3("ZZK_LOJA")[1])
+    Local lGeral  := Empty(cCodigo) .And. Empty(cLoja)
     Local cId     := oMaster:GetValue("ZZK_ID")
 
     If nOper == MODEL_OPERATION_INSERT .Or. nOper == MODEL_OPERATION_UPDATE
 
-        // 1) O cliente/fornecedor precisa existir
-        If cTipo == "C"
+        // 1) Em branco = alçada geral. Preenchido, o cliente/fornecedor precisa existir
+        If lGeral
+            lRet := .T.
+        ElseIf Empty(cCodigo) .Or. Empty(cLoja)
+            Help(,, "GLHSAP11",, "Preencha o código e a loja, ou deixe os dois em branco para a alçada geral.", 1, 0)
+            lRet := .F.
+        ElseIf cTipo == "C"
             SA1->(DbSetOrder(1)) // A1_FILIAL+A1_COD+A1_LOJA
             If !SA1->(DbSeek(xFilial("SA1") + PadR(cCodigo, TamSX3("A1_COD")[1]) + PadR(cLoja, TamSX3("A1_LOJA")[1])))
                 Help(,, "GLHSAP11",, "Cliente " + AllTrim(cCodigo) + "/" + AllTrim(cLoja) + " não encontrado.", 1, 0)
@@ -148,11 +161,12 @@ Static Function VldTudo(oModel)
             EndIf
         EndIf
 
-        // 2) Não pode ter dois cabeçalhos para o mesmo cliente/fornecedor
+        // 2) Não pode ter dois cabeçalhos para o mesmo cliente/fornecedor,
+        //    nem duas alçadas gerais do mesmo tipo
         If lRet
             ZZK->(DbSetOrder(1)) // ZZK_FILIAL+ZZK_TIPO+ZZK_CODIGO+ZZK_LOJA
             If ZZK->(DbSeek(xFilial("ZZK") + cTipo + cCodigo + cLoja)) .And. ZZK->ZZK_ID != cId
-                Help(,, "GLHSAP11",, "Já existe cadastro de aprovadores para este " + IIF(cTipo == "C", "cliente", "fornecedor") + " (ID " + ZZK->ZZK_ID + ").", 1, 0)
+                Help(,, "GLHSAP11",, IIF(lGeral, "Já existe uma alçada geral de ", "Já existe cadastro de aprovadores para este ") + IIF(cTipo == "C", "cliente", "fornecedor") + " (ID " + ZZK->ZZK_ID + ").", 1, 0)
                 lRet := .F.
             EndIf
         EndIf
@@ -190,6 +204,11 @@ User Function GLH11NOM(cOrigem)
         cTipo   := ZZK->ZZK_TIPO
         cCodigo := ZZK->ZZK_CODIGO
         cLoja   := ZZK->ZZK_LOJA
+    EndIf
+
+    // Sem código e loja: alçada geral do tipo
+    If !Empty(cTipo) .And. Empty(cCodigo) .And. Empty(cLoja)
+        Return PadR("ALÇADA GERAL", nTam)
     EndIf
 
     If Empty(cCodigo) .Or. Empty(cLoja)
